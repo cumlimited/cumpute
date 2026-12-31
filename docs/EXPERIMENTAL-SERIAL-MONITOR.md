@@ -45,7 +45,14 @@ USB vendor commands or firmware update compatibility.
   through the physical adapter. Actual line timing, other settings
   and DTR/RTS voltages were not independently measured. No device
   firmware was modified.
+- Physical CH343 hot-unplug with COM3 open and idle, after a successful
+  text loopback at 115200: the host reported `serial COM3: input disconnected`;
+  the Windows virtual port remained open, CTS changed from true to false,
+  a read ended in the configured timeout, and closing COM3 returned true.
+  The VM remained responsive and shut down cleanly. The original VM's disk
+  and vars metadata were unchanged. Replug was not tested; no automatic
+  reconnection is intended.
 - The general app test initially could not find host firmware. A staged
   official firmware fixture progressed to the shared-screen check, which
   the sandbox denied. Do not claim a fully green app suite from this run.
-- Other USB UART models, independent measurement of physical line settings and modem signals, Linux guest behaviour, and unplug/replug need additional validation. A CH343 loopback is not a firmware-update test or proof of arbitrary USB passthrough.
+- Other USB UART models, independent measurement of physical line settings and modem signals, Linux guest behaviour, and replug need additional validation. A CH343 loopback is not a firmware-update test or proof of arbitrary USB passthrough.
