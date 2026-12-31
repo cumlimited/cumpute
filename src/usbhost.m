@@ -150,8 +150,15 @@ static void submit(UsbRequest *r) {
         // setting changes also have to update the kernel's pipe objects.
         if (req.bmRequestType == 0 && req.bRequest == 5)
             return complete(r, 1, 0);
-        if (req.bmRequestType == 0 && req.bRequest == 9)
+        if (req.bmRequestType == 0 && req.bRequest == 9) {
             ok = configure(req.wValue, &error);
+            // Deconfiguration alone does not establish that a failed interface now works.
+            if (!ok || req.wValue) {
+                UsbDevice selected = get_attached();
+                selected.config_failed = !ok;
+                set_attached(selected);
+            }
+        }
         else if (req.bmRequestType == 1 && req.bRequest == 11) {
             close_pipes(req.wIndex);
             ok = [interfaces[@(req.wIndex)] selectAlternateSetting:req.wValue error:&error];
@@ -206,11 +213,37 @@ static unsigned speed(io_service_t service) {
     if (!n) return 0;
     return n.intValue == 0 ? 2 : n.intValue == 1 ? 1 : n.intValue == 2 ? 3 : 4;
 }
-static BOOL blocked(io_service_t s) {
+static BOOL internal_device(io_service_t s) {
     id fixed = property(s, CFSTR("non-removable"));
-    return [property(s, CFSTR("bDeviceClass")) intValue] == 9 ||
-           property(s, CFSTR("built-in")) != nil ||
+    return property(s, CFSTR("built-in")) != nil ||
            (fixed && ![[fixed description].lowercaseString isEqual:@"no"] && ![fixed isEqual:@NO]);
+}
+static BOOL blocked(io_service_t s) {
+    return internal_device(s) || [property(s, CFSTR("bDeviceClass")) intValue] == 9;
+}
+// Read-only hint: a service matched below an interface may be a host driver.
+// This is not a claim that the interface is exclusively open or that capture is available.
+static BOOL driver_present(io_service_t service) {
+    io_iterator_t iter;
+    if (IORegistryEntryGetChildIterator(service, kIOServicePlane, &iter)) return NO;
+    BOOL present = NO;
+    io_service_t interface;
+    while (!present && (interface = IOIteratorNext(iter))) {
+        if (IOObjectConformsTo(interface, "IOUSBHostInterface")) {
+            io_iterator_t clients;
+            if (!IORegistryEntryGetChildIterator(interface, kIOServicePlane, &clients)) {
+                io_service_t client;
+                while (!present && (client = IOIteratorNext(clients))) {
+                    present = !IOObjectConformsTo(client, "IOUserClient");
+                    IOObjectRelease(client);
+                }
+                IOObjectRelease(clients);
+            }
+        }
+        IOObjectRelease(interface);
+    }
+    IOObjectRelease(iter);
+    return present;
 }
 static uint64_t registry_id(io_service_t service) {
     uint64_t entry = 0;
@@ -221,8 +254,7 @@ static UsbDevice identify(io_service_t service) {
                    .vid = [property(service, CFSTR("idVendor")) unsignedIntValue],
                    .pid = [property(service, CFSTR("idProduct")) unsignedIntValue],
                    .registry_id = registry_id(service)};
-    const char *name = [property(service, CFSTR("USB Product Name")) description].UTF8String;
-    snprintf(d.name, sizeof d.name, "%s", name ?: "");
+    snprintf(d.name, sizeof d.name, "%s", [property(service, CFSTR("USB Product Name")) description].UTF8String ?: "");
     return d;
 }
 static BOOL usb_same_device(const UsbDevice *a, const UsbDevice *b) {
@@ -324,8 +356,11 @@ int usb_devices(UsbDevice *devices, int max) { // the IORegistry only, never the
         while ((s = IOIteratorNext(iter))) {
             UsbDevice identity = identify(s);
             if (count < max && identity.location && identity.registry_id &&
-                identity.registry_id != attached.registry_id && speed(s) && !blocked(s))
+                identity.registry_id != attached.registry_id && !internal_device(s)) {
+                identity.support = (blocked(s) || !speed(s)) ? USB_SUPPORT_UNSUPPORTED :
+                                   driver_present(s) ? USB_SUPPORT_DRIVER_PRESENT : USB_SUPPORT_CANDIDATE;
                 devices[count++] = identity;
+            }
             IOObjectRelease(s);
         }
         IOObjectRelease(iter);

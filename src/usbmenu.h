@@ -27,7 +27,17 @@ static void usb_menu_choice(NSMenu *menu, id target, SEL action, UsbDevice previ
     item.representedObject = [NSData dataWithBytes:&choice length:sizeof choice];
     item.state = previous.registry_id == next.registry_id ? NSControlStateValueOn : NSControlStateValueOff;
     item.toolTip = next.registry_id ? usb_device_title(next) : @"Release the connected USB device back to macOS.";
-    item.enabled = YES;
+    item.enabled = next.support != USB_SUPPORT_UNSUPPORTED;
+    if (next.config_failed) {
+        item.title = [title stringByAppendingString:@" — USB setup failed"];
+        item.toolTip = @"The guest could not configure this USB device. Check the log; select No device to release it.";
+    } else if (next.support == USB_SUPPORT_UNSUPPORTED) {
+        item.title = [title stringByAppendingString:@" — Not supported"];
+        item.toolTip = @"Essplode cannot attach this USB hub or device of unknown link speed.";
+    } else if (next.support == USB_SUPPORT_DRIVER_PRESENT) {
+        item.title = [title stringByAppendingString:@" — macOS driver"];
+        item.toolTip = @"A macOS driver is matched to an interface; USB passthrough may be unavailable.";
+    }
 }
 static void usb_menu_fill(NSMenu *menu, id target, SEL action, const UsbDevice *devices, int n, BOOL busy) {
     [menu removeAllItems];

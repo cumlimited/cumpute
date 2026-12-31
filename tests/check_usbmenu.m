@@ -44,6 +44,18 @@ int main(void) {
         assert([menu.itemArray[1].title containsString:@"No eligible"] && !menu.itemArray[1].enabled);
         assert(usb_selection_error(USB_SELECT_STALE).length && usb_selection_error(USB_SELECT_OPEN_FAILED).length);
         assert(usb_selection_error(USB_SELECT_OK) == nil);
+        UsbDevice warnings[] = {
+            {.location=0x100, .vid=0x303a, .pid=0x1001, .name="USB serial", .registry_id=1, .support=USB_SUPPORT_DRIVER_PRESENT},
+            {.location=0x200, .vid=0x1234, .pid=0x0001, .name="USB Hub", .registry_id=2, .support=USB_SUPPORT_UNSUPPORTED},
+        };
+        usb_menu_fill(menu, nil, @selector(description), warnings, 2, NO);
+        assert(menu.itemArray[1].enabled && [menu.itemArray[1].title containsString:@"macOS driver"]);
+        assert(!menu.itemArray[2].enabled && [menu.itemArray[2].title containsString:@"Not supported"]);
+        warnings[0].attached = 1;
+        warnings[0].config_failed = 1;
+        usb_menu_fill(menu, nil, @selector(description), warnings, 2, NO);
+        assert(menu.itemArray[1].state == NSControlStateValueOn && [menu.itemArray[1].title containsString:@"USB setup failed"]);
+        assert(menu.itemArray[0].enabled);
     }
     puts("USB selector menu OK");
 }

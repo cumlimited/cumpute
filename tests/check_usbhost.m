@@ -28,6 +28,13 @@ static NSMutableData *buffer;
     aborts++;
     return YES;
 }
+- (BOOL)configureWithValue:(NSUInteger)value matchInterfaces:(BOOL)match error:(NSError **)error {
+    if (value) {
+        if (error) *error = [NSError errorWithDomain:@"Synthetic USB" code:1 userInfo:nil];
+        return NO;
+    }
+    return YES;
+}
 - (void)destroy { destroyed++; }
 @end
 @interface Interface : Fixture
@@ -82,6 +89,16 @@ int main(void) {
         assert(usb_change(selected, selected) == USB_SELECT_OK);
         assert(usb_change(selected, unverified) == USB_SELECT_STALE);
         assert(usb_connection() && !destroyed);
+        UsbRequest *configuration = calloc(1, sizeof *configuration);
+        configuration->connection = usb_connection();
+        memcpy(configuration->setup, (uint8_t[]){0, 9, 1, 0, 0, 0, 0, 0}, 8);
+        usb_submit(configuration); drain();
+        assert(usb_take() == configuration && configuration->code == 6 && get_attached().config_failed);
+        configuration->setup[2] = 0;
+        usb_submit(configuration); drain();
+        assert(usb_take() == configuration && configuration->code == 1 && get_attached().config_failed);
+        free(configuration);
+        dispatch_sync(worker, ^{ pipes[0x81] = (id)[Fixture new]; });
         UsbRequest *r = job(0);
         drain();
         assert(usb_take() == r && r->code == 1 && r->actual == 4 && !memcmp(r->data, "abcd", 4));
@@ -143,7 +160,7 @@ int main(void) {
         free(r);
         saved(kIOReturnAborted, 0);
         drain();
-        assert(!usb_take() && kicks == 9);
+        assert(!usb_take() && kicks == 11);
     }
     puts("USB host worker OK");
 }

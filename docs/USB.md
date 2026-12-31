@@ -37,6 +37,12 @@ unplugged or changed into a bootloader, reopen the menu and explicitly choose
 the new device. Failures are shown in the guest window as well as the emulator
 log. Disconnect only after the guest has finished any operation, especially
 firmware updates, and safely removed storage. macOS-owned devices may not open.
+External hubs and devices of unknown link speed are shown as **Not supported**
+and cannot be selected. Internal or non-removable devices stay hidden. A
+**macOS driver** label is a read-only hint, not a compatibility guarantee;
+a matched driver may prevent the guest from opening its interfaces. If the
+guest's USB configuration request fails, the selected device is labeled
+**USB setup failed** until the guest configures it successfully or it is released.
 There is no automatic capture, reconnect or change to the single-device limit.
 
 ## Use the control FIFO

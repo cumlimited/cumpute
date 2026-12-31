@@ -1312,6 +1312,8 @@ static int vgpu_env(void);
         confirm.informativeText = @"Finish any operation or firmware update in the guest and safely remove the device before disconnecting it.";
     else
         confirm.informativeText = @"This VM will have raw read and write access to the selected device. Only connect a device you recognize and are not using in macOS.";
+    if (attach && choice.next.support == USB_SUPPORT_DRIVER_PRESENT)
+        confirm.informativeText = [confirm.informativeText stringByAppendingString:@" A macOS driver is matched to this device; the guest may be unable to claim its interfaces."];
     [confirm addButtonWithTitle:releasing && attach ? @"Switch Device" : attach ? @"Connect" : @"Disconnect"];
     [confirm addButtonWithTitle:@"Cancel"];
     [confirm beginSheetModalForWindow:win completionHandler:^(NSModalResponse response) {
