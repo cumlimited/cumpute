@@ -15,6 +15,7 @@
 #include "cliphash.h"
 #include "drop.h"
 #include "usb.h"
+#import "usbmenu.h"
 #include "pads.h"
 #include "keys.h"
 #include "live.h"
@@ -1139,22 +1140,11 @@ static void recent_fill(void) {
     clear.target = view;
 }
 static NSMenu *usb_menu;
+static BOOL usb_changing; // main-thread only; one operation/confirmation at a time
 static void usb_fill(void) {
-    [usb_menu removeAllItems];
     UsbDevice devices[64];
-    int n = usb_devices(devices, 64);
-    if (n <= 0) {
-        [usb_menu addItemWithTitle:n < 0 ? @"USB passthrough is off" : @"No USB devices found" action:nil keyEquivalent:@""].enabled = NO;
-        return;
-    }
-    for (int i = 0; i < n; i++) {
-        NSString *text = devices[i].name[0] ? [NSString stringWithFormat:@"%s %04x:%04x", devices[i].name, devices[i].vid, devices[i].pid]
-                                            : [NSString stringWithFormat:@"%04x:%04x", devices[i].vid, devices[i].pid];
-        NSMenuItem *item = [usb_menu addItemWithTitle:text action:@selector(toggleUSB:) keyEquivalent:@""];
-        item.target = view;
-        item.tag = devices[i].location;
-        item.state = devices[i].attached ? NSControlStateValueOn : NSControlStateValueOff;
-    }
+    int n = usb_changing ? 0 : usb_devices(devices, 64);
+    usb_menu_fill(usb_menu, view, @selector(toggleUSB:), devices, n, usb_changing);
 }
 
 static int vgpu_env(void);
@@ -1304,14 +1294,42 @@ static int vgpu_env(void);
 - (void)muteSound:(id)sender {
     atomic_store(&audio_muted, !atomic_load(&audio_muted));
 }
-- (void)toggleUSB:(NSMenuItem *)item { // usb_control runs off the main thread, as from the control channel: keep it there
-    unsigned location = (unsigned)item.tag;
-    int attached = item.state == NSControlStateValueOn;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        char args[32];
-        snprintf(args, sizeof args, "%s %08x", attached ? "detach" : "attach", location);
-        usb_control(args);
-    });
+- (void)toggleUSB:(NSMenuItem *)item {
+    NSData *data = item.representedObject;
+    if (usb_changing || ![data isKindOfClass:NSData.class] || data.length != sizeof(UsbMenuChoice)) return;
+    UsbMenuChoice choice;
+    [data getBytes:&choice length:sizeof choice];
+    if (choice.previous.registry_id == choice.next.registry_id) return;
+    BOOL attach = choice.next.registry_id != 0;
+    BOOL releasing = choice.previous.registry_id != 0;
+    usb_changing = YES;
+    NSAlert *confirm = [NSAlert new];
+    confirm.messageText = attach ? [NSString stringWithFormat:@"Connect %@?", usb_device_title(choice.next)]
+                                 : [NSString stringWithFormat:@"Disconnect %@?", usb_device_title(choice.previous)];
+    if (releasing && attach)
+        confirm.informativeText = [NSString stringWithFormat:@"This will release %@ and connect %@ to this VM. Finish any operation or firmware update in the guest before switching.", usb_device_name(choice.previous), usb_device_name(choice.next)];
+    else if (releasing)
+        confirm.informativeText = @"Finish any operation or firmware update in the guest and safely remove the device before disconnecting it.";
+    else
+        confirm.informativeText = @"This VM will have raw read and write access to the selected device. Only connect a device you recognize and are not using in macOS.";
+    [confirm addButtonWithTitle:releasing && attach ? @"Switch Device" : attach ? @"Connect" : @"Disconnect"];
+    [confirm addButtonWithTitle:@"Cancel"];
+    [confirm beginSheetModalForWindow:win completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) { usb_changing = NO; return; }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            UsbSelectResult result = usb_change(choice.previous, choice.next);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                usb_changing = NO;
+                NSString *error = usb_selection_error(result);
+                if (error) {
+                    NSAlert *alert = [NSAlert new];
+                    alert.messageText = @"Could not change USB device";
+                    alert.informativeText = error;
+                    [alert beginSheetModalForWindow:win completionHandler:nil];
+                }
+            });
+        });
+    }];
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }

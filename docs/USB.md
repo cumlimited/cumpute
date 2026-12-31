@@ -26,6 +26,19 @@ macOS can list one controller twice, for its cable and for Bluetooth. `src/pads.
 plugged in at once, others when a button is pressed. Input goes to the machine whose window is in front. Vibration is
 accepted and ignored. A machine suspended by a build without these ports gets them at its next start.
 
+## Select a device in the running machine
+
+After enabling **USB and game controllers** and starting the machine, open its
+**Devices → USB Devices** menu. Select a device by name or choose **No device**.
+The active selection has a checkmark; changing it requires confirmation and
+releases the previous device before connecting the next. Names show VID:PID; identical devices also show the port.
+The selector verifies the exact current IORegistry service; if the device was
+unplugged or changed into a bootloader, reopen the menu and explicitly choose
+the new device. Failures are shown in the guest window as well as the emulator
+log. Disconnect only after the guest has finished any operation, especially
+firmware updates, and safely removed storage. macOS-owned devices may not open.
+There is no automatic capture, reconnect or change to the single-device limit.
+
 ## Use the control FIFO
 
 Send one command per line to the machine's control FIFO. Results and errors

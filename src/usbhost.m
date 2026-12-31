@@ -16,7 +16,19 @@ static NSMutableDictionary<NSNumber *, IOUSBHostInterface *> *interfaces;
 static IOUSBHostPipe *pipes[256];
 static int pipe_interface[256]; // whose pipe it is, as another interface's alternate setting leaves it alone
 static unsigned location;
-static _Atomic unsigned attached_loc; // location, for readers off the worker (the Devices menu)
+static pthread_mutex_t attached_lock = PTHREAD_MUTEX_INITIALIZER;
+static UsbDevice attached_snapshot; // current device identity and name for the Devices menu
+static void set_attached(UsbDevice d) {
+    pthread_mutex_lock(&attached_lock);
+    attached_snapshot = d;
+    pthread_mutex_unlock(&attached_lock);
+}
+static UsbDevice get_attached(void) {
+    pthread_mutex_lock(&attached_lock);
+    UsbDevice d = attached_snapshot;
+    pthread_mutex_unlock(&attached_lock);
+    return d;
+}
 static _Atomic uint64_t connection;
 static uint64_t generation, serial[256];
 static UsbRequest *active[256];
@@ -76,7 +88,8 @@ static void detach(void) {
     [device destroy];
     device = nil;
     fprintf(stderr, "usb: detached %08x\n", location);
-    location = 0, attached_loc = 0;
+    location = 0;
+    set_attached((UsbDevice){0});
     pc_kick();
 }
 static void shutdown_usb(void) {
@@ -199,18 +212,36 @@ static BOOL blocked(io_service_t s) {
            property(s, CFSTR("built-in")) != nil ||
            (fixed && ![[fixed description].lowercaseString isEqual:@"no"] && ![fixed isEqual:@NO]);
 }
-static void open_device(io_service_t service, unsigned loc) {
+static uint64_t registry_id(io_service_t service) {
+    uint64_t entry = 0;
+    return IORegistryEntryGetRegistryEntryID(service, &entry) == KERN_SUCCESS ? entry : 0;
+}
+static UsbDevice identify(io_service_t service) {
+    UsbDevice d = {.location = [property(service, CFSTR("locationID")) unsignedIntValue],
+                   .vid = [property(service, CFSTR("idVendor")) unsignedIntValue],
+                   .pid = [property(service, CFSTR("idProduct")) unsignedIntValue],
+                   .registry_id = registry_id(service)};
+    const char *name = [property(service, CFSTR("USB Product Name")) description].UTF8String;
+    snprintf(d.name, sizeof d.name, "%s", name ?: "");
+    return d;
+}
+static BOOL usb_same_device(const UsbDevice *a, const UsbDevice *b) {
+    return a->registry_id && a->registry_id == b->registry_id && a->location == b->location &&
+           a->vid == b->vid && a->pid == b->pid;
+}
+static UsbSelectResult open_device(io_service_t service, unsigned loc) {
     unsigned link = speed(service);
-    if (!loc || !link || blocked(service)) {
+    UsbDevice attached = identify(service);
+    if (!loc || !attached.registry_id || !link || blocked(service)) {
         fprintf(stderr, "usb: refusing internal device, hub or unknown speed/location\n");
-        return;
+        return USB_SELECT_UNAVAILABLE;
     }
     unsigned options = 0;
     if (getenv("USB_CAPTURE") && !strcmp(getenv("USB_CAPTURE"), "1")) {
         IOReturn result = IOServiceAuthorize(service, kIOServiceInteractionAllowed);
         if (result) {
             fprintf(stderr, "usb: capture authorization failed (%#x)\n", result);
-            return;
+            return USB_SELECT_OPEN_FAILED;
         }
         options = IOUSBHostObjectInitOptionsDeviceCapture;
     }
@@ -222,12 +253,16 @@ static void open_device(io_service_t service, unsigned loc) {
         }];
     if (!device) {
         fprintf(stderr, "usb: open %08x failed: %s (%#x)\n", loc, error.localizedDescription.UTF8String, (unsigned)error.code);
-        return;
+        return USB_SELECT_OPEN_FAILED;
     }
-    location = loc, attached_loc = loc;
+    location = loc;
+    attached.location = loc;
+    attached.attached = 1;
+    set_attached(attached);
     connection = (++generation << 8) | link;
     fprintf(stderr, "usb: attached id=%08x speed=%u\n", loc, link);
     pc_kick();
+    return USB_SELECT_OK;
 }
 static void scan(BOOL list, BOOL pair, unsigned x, unsigned y) {
     io_iterator_t iter;
@@ -279,26 +314,60 @@ int usb_devices(UsbDevice *devices, int max) { // the IORegistry only, never the
     if (!xhci_on() || !devices || max <= 0)
         return -1;
     int count = 0;
+    UsbDevice attached = get_attached();
+    if (attached.registry_id) { attached.attached = 1; devices[count++] = attached; }
     @autoreleasepool {
         io_iterator_t iter;
         if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &iter))
-            return 0;
+            return count;
         io_service_t s;
         while ((s = IOIteratorNext(iter))) {
-            unsigned l = [property(s, CFSTR("locationID")) unsignedIntValue];
-            if (count < max && l && speed(s) && !blocked(s)) { // what open_device would accept
-                id name = property(s, CFSTR("USB Product Name"));
-                UsbDevice *d = &devices[count++];
-                *d = (UsbDevice){l, [property(s, CFSTR("idVendor")) unsignedIntValue],
-                                 [property(s, CFSTR("idProduct")) unsignedIntValue], "", attached_loc == l};
-                const char *text = name ? [name description].UTF8String : "";
-                snprintf(d->name, sizeof d->name, "%s", text ? text : "");
-            }
+            UsbDevice identity = identify(s);
+            if (count < max && identity.location && identity.registry_id &&
+                identity.registry_id != attached.registry_id && speed(s) && !blocked(s))
+                devices[count++] = identity;
             IOObjectRelease(s);
         }
         IOObjectRelease(iter);
     }
     return count;
+}
+// UI selection must refer to the same enumerated service, not just a reusable port or VID:PID.
+UsbSelectResult usb_change(UsbDevice previous, UsbDevice next) {
+    if (!xhci_on()) return USB_SELECT_DISABLED;
+    // A zero-initialized selection means no device; a port without an identity is invalid.
+    if ((next.registry_id == 0) != (next.location == 0) ||
+        (previous.registry_id == 0) != (previous.location == 0))
+        return USB_SELECT_STALE;
+    __block UsbSelectResult result = USB_SELECT_STALE;
+    dispatch_sync(usb_worker(), ^{ @autoreleasepool {
+        UsbDevice current = get_attached();
+        if (device ? !usb_same_device(&previous, &current) : previous.registry_id != 0) return;
+        if (!next.registry_id) {
+            if (device) detach();
+            result = USB_SELECT_OK;
+        } else if (device && usb_same_device(&next, &current)) {
+            result = USB_SELECT_OK;
+        } else {
+            io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                      IORegistryEntryIDMatching(next.registry_id));
+            if (service) {
+                if (IOObjectConformsTo(service, "IOUSBHostDevice")) {
+                    UsbDevice selected = identify(service);
+                    if (usb_same_device(&next, &selected)) {
+                        if (!speed(service) || blocked(service)) result = USB_SELECT_UNAVAILABLE;
+                        else {
+                            // Validate the new identity before releasing the old one; never auto-capture.
+                            if (device) detach();
+                            result = open_device(service, selected.location);
+                        }
+                    }
+                }
+                IOObjectRelease(service);
+            }
+        }
+    } });
+    return result;
 }
 void usb_control(const char *args) {
     if (!xhci_on()) {
