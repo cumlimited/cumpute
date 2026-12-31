@@ -34,8 +34,8 @@ The active selection has a checkmark; changing it requires confirmation and
 releases the previous device before connecting the next. Names show VID:PID; identical devices also show the port.
 The selector verifies the exact current IORegistry service; if the device was
 unplugged or changed into a bootloader, reopen the menu and explicitly choose
-the new device. Failures are shown in the guest window as well as the emulator
-log. Disconnect only after the guest has finished any operation, especially
+the new device. Failures are shown in the guest window; open and capture failures are also written
+to the emulator log. Disconnect only after the guest has finished any operation, especially
 firmware updates, and safely removed storage. macOS-owned devices may not open.
 External hubs and devices of unknown link speed are shown as **Not supported**
 and cannot be selected. Internal or non-removable devices stay hidden. A

@@ -6,8 +6,10 @@
 
 typedef struct { UsbDevice previous, next; } UsbMenuChoice;
 static NSString *usb_device_name(UsbDevice d) {
-    NSString *name = [[NSString alloc] initWithBytes:d.name length:strnlen(d.name, sizeof d.name)
-                                           encoding:NSUTF8StringEncoding];
+    NSString *name = nil;
+    // The byte-limited registry snapshot may end midway through a UTF-8 character.
+    for (size_t length = strnlen(d.name, sizeof d.name); length && !name; length--)
+        name = [[NSString alloc] initWithBytes:d.name length:length encoding:NSUTF8StringEncoding];
     name = [[name componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@" "];
     return name.length ? name : @"USB device";
 }
@@ -65,7 +67,7 @@ static NSString *usb_selection_error(UsbSelectResult result) {
         case USB_SELECT_DISABLED: return @"USB passthrough is disabled. Enable it in the VM’s Sharing settings before startup.";
         case USB_SELECT_STALE: return @"The device list has changed. Open USB Devices again and select the intended device.";
         case USB_SELECT_UNAVAILABLE: return @"This device cannot be passed through.";
-        case USB_SELECT_OPEN_FAILED: return @"macOS or another process may be using the device. Close its host application and try again. No new device was connected; check the current selection.";
+        case USB_SELECT_OPEN_FAILED: return @"A macOS driver, another process, device removal or capture authorization may have prevented opening it. If a host application is using the device, close it and try again. No new device was connected; check the current selection.";
     }
     return @"The USB operation could not be completed.";
 }

@@ -290,6 +290,7 @@ static UsbSelectResult open_device(io_service_t service, unsigned loc) {
     location = loc;
     attached.location = loc;
     attached.attached = 1;
+    attached.support = driver_present(service) ? USB_SUPPORT_DRIVER_PRESENT : USB_SUPPORT_CANDIDATE;
     set_attached(attached);
     connection = (++generation << 8) | link;
     fprintf(stderr, "usb: attached id=%08x speed=%u\n", loc, link);
