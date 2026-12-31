@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // make build/check_dev && build/check_dev
+#include <sys/socket.h>
 #include "../src/hda.h"
 #include "../src/pc.h"
 #include "../src/q35.h"
@@ -6125,7 +6126,7 @@ static void test_serial_monitor(void) {
     check("com3-disabled-by-default", !pc_io(&c, 0x3e8, 1, 0, &v));
     int fds[2];
     if (pipe(fds)) { check("com3-pipe", 0); return; }
-    check("com3-attach", pc_serial3_set_fd(fds[0]));
+    check("com3-attach", pc_serial3_set_fd(fds[0], 0));
     check("com3-port-present", pc_io(&c, 0x3e8, 1, 0, &v));
     io_out(0x3eb, 1, 3);
     io_out(0x3ec, 1, 0x10);
@@ -6142,9 +6143,46 @@ static void test_serial_monitor(void) {
     eq("com1-unaffected", io_in(0x3fd, 1) & 1, 0);
     eq("com2-unaffected", io_in(0x2fd, 1) & 1, 0);
     close(fds[1]);
-    pc_serial3_set_fd(-1);
+    pc_serial3_set_fd(-1, 0);
     pc_power_on();
     check("com3-detached", !pc_io(&c, 0x3e8, 1, 0, &v));
+}
+
+static void test_serial_duplex(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    check("com3-duplex-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'X');
+    now_ns += 10000000;
+    run_cpu();
+    char c = 0;
+    eq("com3-nonfifo-tx", read(fds[1], &c, 1), 1);
+    eq("com3-nonfifo-byte", c, 'X');
+    io_out(0x3ea, 1, 1);
+    io_out(0x3e8, 1, 'Y');
+    now_ns += 10000000;
+    run_cpu();
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-fifo-tx", read(fds[1], &c, 1), 1);
+    eq("com3-fifo-byte", c, 'Y');
+    check("com3-reply", write(fds[1], "Z", 1) == 1);
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-duplex-rx", io_in(0x3e8, 1), 'Z');
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3e8, 1, 'L');
+    now_ns += 10000000;
+    run_cpu();
+    check("com3-loopback-does-not-transmit", read(fds[1], &c, 1) < 0);
+    eq("com3-duplex-loopback", io_in(0x3e8, 1), 'L');
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
 }
 
 static void test_rtc_pm_serial(void) {
@@ -8547,6 +8585,7 @@ int main(int argc, char **argv) {
     test_pit_ext();
     test_pic();
     test_serial_monitor();
+    test_serial_duplex();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

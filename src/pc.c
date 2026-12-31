@@ -4,6 +4,8 @@
 #include "guest.h"
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -1320,27 +1322,89 @@ void pc_serial_stats(void) {
 static struct Ua uas[3] = {[0] = {.dll = 1, .irq = 4}, [1] = {.dll = 1, .irq = 3}, [2] = {.dll = 1, .irq = 5}};
 static pthread_mutex_t ua_mu[3] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER}; // guards w/gen vs the feed threads
 int pc_serial3_enabled;
-static int serial3_fd = -1;
+static int serial3_fd = -1, serial3_transmit, serial3_tty, serial3_modem_warned;
 static u64 serial3_due;
-// Called before the CPU threads start (or after they stop); ownership transfers on success.
-int pc_serial3_set_fd(int fd) {
+static u8 serial3_out[16384];
+static u32 serial3_r, serial3_w;
+static void serial3_disconnect(const char *reason) {
+    fprintf(stderr, "serial COM3: %s\n", reason);
+    if (serial3_fd >= 0) close(serial3_fd);
+    ST(serial3_fd, -1);
+    serial3_r = serial3_w = 0;
+    ST(serial3_due, 0);
+}
+// Ownership transfers only on success. Called before the CPU threads start (or after they stop).
+int pc_serial3_set_fd(int fd, int transmit) {
     if (fd >= 0) {
         int flags = fcntl(fd, F_GETFL);
-        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        if (flags < 0 || (transmit && (flags & O_ACCMODE) != O_RDWR) ||
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
             return 0;
+        (void)fcntl(fd, F_SETNOSIGPIPE, 1);
     }
-    if (serial3_fd >= 0 && serial3_fd != fd)
-        close(serial3_fd);
-    serial3_fd = fd;
+    if (serial3_fd >= 0 && serial3_fd != fd) close(serial3_fd);
+    ST(serial3_fd, fd);
     pc_serial3_enabled = fd >= 0;
-    serial3_due = 0;
+    serial3_transmit = !!transmit;
+    serial3_tty = fd >= 0 && isatty(fd);
+    serial3_modem_warned = 0;
+    serial3_r = serial3_w = 0;
+    ST(serial3_due, 0);
     return 1;
 }
-static void serial3_poll(u64 now) {
-    if (serial3_fd < 0 || (serial3_due && now < serial3_due))
+static void serial3_send(const u8 *b, int n) {
+    if (!serial3_transmit || serial3_fd < 0 || !n) return;
+    if ((u32)n > sizeof serial3_out - (serial3_w - serial3_r)) {
+        serial3_disconnect("output queue full; disconnected to avoid silent data corruption");
         return;
-    serial3_due = now + 10000000;
+    }
+    for (int k = 0; k < n; k++) serial3_out[serial3_w++ % sizeof serial3_out] = b[k];
+    ST(serial3_due, host_ns());
+    pc_kick();
+}
+static void serial3_line(struct Ua *u) {
+    if (!serial3_transmit || !serial3_tty || serial3_fd < 0 || (u->lcr & 128) || (u->mcr & 16)) return;
+    u32 div = u->dll | u->dlm << 8;
+    if (!div) return;
+    struct termios t;
+    if (tcgetattr(serial3_fd, &t)) { serial3_disconnect("cannot read line settings"); return; }
+    t.c_cflag &= ~(CSIZE | CSTOPB | PARENB | PARODD);
+    static const tcflag_t sizes[] = {CS5, CS6, CS7, CS8};
+    t.c_cflag |= sizes[u->lcr & 3];
+    if (u->lcr & 4) t.c_cflag |= CSTOPB;
+    if (u->lcr & 8) { t.c_cflag |= PARENB; if (!(u->lcr & 16)) t.c_cflag |= PARODD; }
+    if (u->lcr & 32 || ((u->lcr & 7) == 4)) {
+        serial3_disconnect("unsupported mark/space parity or 1.5 stop bits"); return;
+    }
+    if (cfsetspeed(&t, 115200 / div) || tcsetattr(serial3_fd, TCSANOW, &t))
+        serial3_disconnect("line configuration unsupported");
+}
+static void serial3_modem(struct Ua *u) {
+    if (!serial3_transmit || !serial3_tty || serial3_fd < 0 || (u->mcr & 16)) return;
+    if (serial3_modem_warned) return;
+    int bits = 0;
+    if (ioctl(serial3_fd, TIOCMGET, &bits)) goto unsupported;
+    bits &= ~(TIOCM_DTR | TIOCM_RTS);
+    if (u->mcr & 1) bits |= TIOCM_DTR;
+    if (u->mcr & 2) bits |= TIOCM_RTS;
+    if (!ioctl(serial3_fd, TIOCMSET, &bits)) return;
+unsupported:
+    serial3_modem_warned = 1;
+    fprintf(stderr, "serial COM3: host driver does not support modem control; DTR/RTS not forwarded\n");
+}
+static void serial3_poll(u64 now) {
+    if (serial3_fd < 0 || (LD(serial3_due) && now < LD(serial3_due))) return;
+    ST(serial3_due, now + 10000000);
     struct Ua *u = &uas[2];
+    if (serial3_transmit && serial3_r != serial3_w) {
+        u32 first = serial3_r % sizeof serial3_out, count = serial3_w - serial3_r;
+        if (count > sizeof serial3_out - first) count = sizeof serial3_out - first;
+        ssize_t n = write(serial3_fd, serial3_out + first, count);
+        if (n > 0) serial3_r += n;
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            serial3_disconnect("output disconnected"); return;
+        }
+    }
     if (u->mcr & 16) return; // the UART's own loopback is isolated from the host
     u8 b[256];
     u32 space = sizeof u->in - (u->w - u->r);
@@ -1351,10 +1415,7 @@ static void serial3_poll(u64 now) {
         ST(u->arrival, now);
         __atomic_store_n(&u->w, u->w + n, __ATOMIC_RELEASE);
     } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-        fprintf(stderr, "serial monitor: input disconnected\n");
-        close(serial3_fd);
-        serial3_fd = -1;
-        serial3_due = 0;
+        serial3_disconnect("input disconnected");
     }
 }
 static int ua_rx(int i) { // a byte is there for the guest to read; COM2 holds it while the guest tools (DTR on) lower RTS
@@ -1373,6 +1434,7 @@ static void ua_drain(int i) {
             guest_rx(u->tx, u->nt), com2_tx += u->nt;
         else if (!i)
             fwrite(u->tx, 1, u->nt, stdout), fflush(stdout);
+        else serial3_send(u->tx, u->nt);
     }
     u->nt = u->tx_due = 0;
     u->thri = 1;
@@ -1491,6 +1553,7 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                     pthread_mutex_unlock(&ua_mu[i]);
                 } else if (i == 1)
                     guest_rx(&x, 1), com2_tx++; // COM2: the guest tools channel; never blocks
+                else if (i == 2) serial3_send(&x, 1);
                 else if (!i) {
                     putchar(x);
                     if (x == '\n' || u->ier == 0)
@@ -1519,11 +1582,17 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                     guest_parser_reset();
             }
             break;
-        case 3: u->lcr = x; break;
+        case 3:
+            if (i == 2 && u->lcr != x && u->nt) ua_drain(i);
+            u->lcr = x;
+            if (i == 2) serial3_line(u);
+            break;
         case 4:
             if ((x ^ u->mcr) & 16 && u->nt)
                 ua_drain(i);
+            int changed = u->mcr ^ (x & 31);
             u->mcr = x & 31;
+            if (i == 2 && (changed & 19)) serial3_modem(u);
             break;
         case 7: u->scr = x; break;
         }
@@ -1555,7 +1624,7 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                 ua_drain(i);
             *v = (u->nt ? 0 : 0x60) | rx;
             break;
-        case 6: *v = u->mcr & 16 ? (u->mcr & 12) << 4 | (u->mcr & 2) << 3 | (u->mcr & 1) << 5 : 0xb0; break;
+        case 6: *v = u->mcr & 16 ? (u->mcr & 12) << 4 | (u->mcr & 2) << 3 | (u->mcr & 1) << 5 : (i == 2 && serial3_fd < 0 ? 0 : 0xb0); break;
         case 7: *v = u->scr; break;
         }
     }
@@ -1840,8 +1909,8 @@ static u64 timers(CPU *c) { // runs what is due; returns the next deadline
     if (!c->id) {
         u64 p = LD(pit[0].next), r = LD(rtc_next), h = LD(hpet.due), m = LD(pm_next), v = LD(pc_dev_due);
         u64 a = LD(uas[0].due), b = LD(uas[1].due), z = LD(uas[2].due);
-        u64 mon = serial3_due;
-        int monitor = serial3_fd >= 0;
+        u64 mon = LD(serial3_due);
+        int monitor = LD(serial3_fd) >= 0;
         if (LD(devkick) || (pc_serial3_enabled && ((z && z <= now) || (monitor && (!mon || mon <= now)))) || (a && a <= now) || (b && b <= now) || (p && p <= now) || (r && r <= now) || (h && h <= now) || (m && m <= now) || (v && v <= now)) {
             pc_lock();
             ST(devkick, 0);
@@ -1851,7 +1920,7 @@ static u64 timers(CPU *c) { // runs what is due; returns the next deadline
                 serial3_poll(now);
                 ua_update(2, now);
                 z = LD(uas[2].due);
-                mon = serial3_due;
+                mon = LD(serial3_due);
             }
             a = LD(uas[0].due), b = LD(uas[1].due);
             if (pc_poll)
@@ -2011,7 +2080,8 @@ void pc_power_on(void) {
         uas[i].dll = 1, uas[i].irq = i == 2 ? 5 : i ? 3 : 4;
         pthread_mutex_unlock(&ua_mu[i]);
     }
-    serial3_due = 0;
+    ST(serial3_due, 0);
+    serial3_r = serial3_w = 0;
     guest_reset();
     rtc_next = rtc_c = port61 = pm1_en = pm1_sts = pm_next = 0, pm1_cnt = 1;
     pm_top = ~0u;

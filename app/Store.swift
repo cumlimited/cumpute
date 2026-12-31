@@ -70,6 +70,13 @@ struct GuestToolsSteps {
 }
 
 final class MachineStore {
+    // One-shot choices only. Never persist a path or automatically reconnect a device.
+    static func serialPortChoices() -> [String] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? []
+        let prefixes = ["cu.usb", "cu.wchusbserial", "cu.SLAB_USBtoUART"]
+        return names.filter { name in prefixes.contains { name.hasPrefix($0) } }.sorted().map { "/dev/" + $0 }
+    }
+
     private let fm = FileManager.default
 
     func superfastBinary() throws -> URL {
@@ -1885,6 +1892,7 @@ final class MachineManager: ObservableObject {
     /// Machines asked to shut down, and when. Forgotten after a while: a system may ignore it, and Stop has to work again.
     @Published private(set) var stopping: [String: Date] = [:]
     @Published private(set) var startedAts: [String: Date] = [:]
+    @Published private(set) var serialMachineIDs: Set<String> = []
     @Published private(set) var mutedIDs: Set<String> = []
     @Published private(set) var disconnectedIDs: Set<String> = []
     @Published private(set) var restoreFailure: RestoreFailure?
@@ -2155,7 +2163,7 @@ final class MachineManager: ObservableObject {
 
     /// bootFromCD: this start only, the firmware tries the CD drives before the disk (SF_BOOT=cd). The firmware's
     /// own boot order is left as it was, so the next ordinary start boots the disk again.
-    func start(machine: Machine, bootFromCD: Bool = false) throws {
+    func start(machine: Machine, bootFromCD: Bool = false, serialPort: String? = nil) throws {
         try ensureNotBusy(machine)
         if processes[machine.id] != nil || checkRunningOnDisk(machine) {
             throw EssplodeError.message("\(machine.name) is already running.")
@@ -2171,6 +2179,14 @@ final class MachineManager: ObservableObject {
         let settings = store.loadSettings(folder: folder)
         let headless = !(ProcessInfo.processInfo.environment["HEADLESS"] ?? "").isEmpty
         var plan = try store.launchPlan(settings: settings, folder: folder, headless: headless)
+        if let serialPort {
+            guard settings.image == nil, settings.suspended != true, !MachineStore.isXP(settings.os ?? ""),
+                  MachineStore.serialPortChoices().contains(serialPort) else {
+                throw EssplodeError.message("A USB serial port must be available and the machine must start from a full UEFI shutdown.")
+            }
+            plan = LaunchPlan(binary: plan.binary, args: plan.args + ["--serial-port", serialPort], env: plan.env)
+            plan.env["SF_SUSPEND"] = ""
+        }
         if bootFromCD {
             guard settings.image == nil, settings.suspended != true else {
                 throw EssplodeError.message("\(machine.name) can only start from a CD after a full shutdown, not from a suspended state.")
@@ -2232,6 +2248,7 @@ final class MachineManager: ObservableObject {
             throw EssplodeError.message("Could not start the machine: \(error.localizedDescription)")
         }
         processes[machine.id] = p
+        if serialPort != nil { serialMachineIDs.insert(machine.id) } else { serialMachineIDs.remove(machine.id) }
         _ = mutedIDs.remove(machine.id) // a fresh superfast starts unmuted
         if settings.suspended != true { try? FileManager.default.removeItem(at: folder.appendingPathComponent("last.ppm")) } // a fresh boot: the suspend picture is stale
         if settings.suspended != true { _ = disconnectedIDs.remove(machine.id) } // a fresh superfast starts connected; a resumed one keeps its cable state (net.link)
@@ -2373,6 +2390,7 @@ final class MachineManager: ObservableObject {
         LiveScreen.forget(pid)
         if !restartingIDs.contains(machineID) { wasOut.remove(machineID) }
         _ = mutedIDs.remove(machineID)
+        _ = serialMachineIDs.remove(machineID)
         if store.readPid(folder: folder) == pid { store.removePid(folder: folder) } // not the file of a run that another copy has started since
         var s = store.loadSettings(folder: folder)
         var changed = false
@@ -2445,6 +2463,7 @@ final class MachineManager: ObservableObject {
 
     /// superfast freezes the machine into suspend.sfs and exits 5; the next Start passes it back with -r.
     func suspend(machine: Machine) throws {
+        guard !serialMachineIDs.contains(machine.id) else { throw EssplodeError.message("Shut down the machine before disconnecting a serial port; suspend is unavailable for this session.") }
         guard machine.canSuspend else { throw EssplodeError.message("Windows XP machines cannot be suspended yet. Shut \(machine.name) down instead.") }
         cancelRestart(machine.id) // a pending Restart must not resume what was just suspended
         // superfast saves last.ppm itself before suspending, so the card shows where it stopped
@@ -2483,7 +2502,7 @@ final class MachineManager: ObservableObject {
     }
 
     func runningMachinesToSuspendOnQuit() -> [Machine] {
-        machines.filter { $0.settings.suspendOnQuit && $0.canSuspend && runningNow($0) }
+        machines.filter { $0.settings.suspendOnQuit && $0.canSuspend && !serialMachineIDs.contains($0.id) && runningNow($0) }
     }
 
     func suspendForQuit(_ targets: [Machine], timeout: TimeInterval = 60, completion: @escaping () -> Void) {

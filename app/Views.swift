@@ -1000,7 +1000,7 @@ struct MachineDetailView: View {
                         .help("\(machine.name) runs inside this window until you open its own")
                 }
                 stopButton
-                if part == nil, !inside, extra.contains(.suspend), machine.canSuspend { Button("Suspend") { suspend() }.disabled(restarting || stopping) }
+                if part == nil, !inside, extra.contains(.suspend), machine.canSuspend, !manager.serialMachineIDs.contains(machine.id) { Button("Suspend") { suspend() }.disabled(restarting || stopping) }
             } else {
                 Button(suspended ? "Resume" : "Start") { start() }.buttonStyle(LeakButtonStyle()).disabled(!startable)
                     .help(suspended ? "Resume \(machine.name)" : "Start \(machine.name)")
@@ -1039,7 +1039,7 @@ struct MachineDetailView: View {
         var top: [MoreItem] = [], discs: [MoreItem] = [], end: [MoreItem] = []
         let tools = MoreItem(title: "Install Guest Tools", enabled: !(suspended || busy)) { onInstallGuestTools() }
         if running {
-            if machine.canSuspend, part != nil || inside || !extra.contains(.suspend) { top.append(MoreItem(title: "Suspend", enabled: !restarting) { suspend() }) }
+            if machine.canSuspend, !manager.serialMachineIDs.contains(machine.id), part != nil || inside || !extra.contains(.suspend) { top.append(MoreItem(title: "Suspend", enabled: !restarting) { suspend() }) }
             if part == nil { top.append(MoreItem(title: "Restart", enabled: !restarting) { restart() }) }
             top.append(MoreItem(title: inside ? "Open Window" : "Show Window") { manager.showMachine(machine) })
             if part == nil { // an installer needs the discs it has
@@ -1055,6 +1055,8 @@ struct MachineDetailView: View {
                                 help: !hasBootableCD ? "Attach an ISO in Settings > Storage first" : MachineStore.isHaiku(machine.settings.os ?? "")
                                     ? "Open Haiku's boot menu: choose the disc (the smaller Haiku) under Select boot volume, then Continue booting"
                                     : "Start \(machine.name) from the disc in its CD drive, this time only") { start(bootFromCD: true) })
+            top.append(MoreItem(title: "Start with Serial Port…", enabled: !suspended && startable && machine.settings.image == nil && !MachineStore.isXP(machine.settings.os ?? ""),
+                                help: "Connect one USB serial device as COM3 for this session only") { startWithSerialPort() })
             let off = machine.isAppSupport && !busy
             end.append(MoreItem(title: "Duplicate", enabled: off && machine.settings.suspended != true) { duplicate() })
             if suspended { end.append(MoreItem(title: "Discard Suspended State", enabled: !busy, risky: true) { confirmDiscard = true }) }
@@ -1093,6 +1095,24 @@ struct MachineDetailView: View {
             let usages = store.diskUsages(folder: folder)
             DispatchQueue.main.async { if manager.selectedMachineID == nil || manager.selectedMachineID == id { diskUsages = usages } }
         }
+    }
+
+    private func startWithSerialPort() {
+        let ports = MachineStore.serialPortChoices()
+        let alert = NSAlert()
+        alert.messageText = "Start with Serial Port"
+        alert.informativeText = "Choose one USB serial device for this boot only. The guest can read, write and change its serial settings. This can reset the device. Shut down the machine before unplugging it. Suspend is unavailable."
+        let chooser = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 350, height: 28), pullsDown: false)
+        chooser.addItem(withTitle: "No device")
+        chooser.addItems(withTitles: ports.map { URL(fileURLWithPath: $0).lastPathComponent })
+        chooser.selectItem(at: 0)
+        alert.accessoryView = chooser
+        alert.addButton(withTitle: "Start")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let index = chooser.indexOfSelectedItem
+        let path = index > 0 && index <= ports.count ? ports[index - 1] : nil
+        do { try manager.start(machine: machine, serialPort: path) } catch { showErrorAlert(error) }
     }
 
     private func start(bootFromCD: Bool = false) {
