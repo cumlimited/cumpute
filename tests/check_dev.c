@@ -3963,7 +3963,7 @@ static void test_hpet(void) {
           b && (v & 0xff) == 1); // with HPET=1 the block is there; by default it stays absent, as before
 
     // The standard 56-byte ACPI HPET table, built for HPET=1.
-    AcpiBlobs ab = acpi_build_tables(LOW_RAM, 0, 0, ncpu, 1, 0);
+    AcpiBlobs ab = acpi_build_tables(LOW_RAM, 0, 0, ncpu, 1, 0, 0);
     const u8 *tbl = ab.tables;
     u32 size = ab.tables_len;
     check("hpet-tables-file", size && size <= 65536);
@@ -6117,6 +6117,34 @@ static void cmos_w(u8 reg, u8 val) {
 static int bcd_ok(u8 v, int lo, int hi) {
     int x = (v >> 4) * 10 + (v & 15);
     return (v & 15) <= 9 && (v >> 4) <= 9 && x >= lo && x <= hi;
+}
+
+static void test_serial_monitor(void) {
+    pc_power_on();
+    u64 v = 0;
+    check("com3-disabled-by-default", !pc_io(&c, 0x3e8, 1, 0, &v));
+    int fds[2];
+    if (pipe(fds)) { check("com3-pipe", 0); return; }
+    check("com3-attach", pc_serial3_set_fd(fds[0]));
+    check("com3-port-present", pc_io(&c, 0x3e8, 1, 0, &v));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3e8, 1, 'M');
+    check("com3-loopback-ready", io_in(0x3ed, 1) & 1);
+    eq("com3-loopback-byte", io_in(0x3e8, 1), 'M');
+    io_out(0x3ec, 1, 8);
+    check("com3-host-source", write(fds[1], "Hi", 2) == 2);
+    run_cpu();
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-host-byte1", io_in(0x3e8, 1), 'H');
+    eq("com3-host-byte2", io_in(0x3e8, 1), 'i');
+    eq("com1-unaffected", io_in(0x3fd, 1) & 1, 0);
+    eq("com2-unaffected", io_in(0x2fd, 1) & 1, 0);
+    close(fds[1]);
+    pc_serial3_set_fd(-1);
+    pc_power_on();
+    check("com3-detached", !pc_io(&c, 0x3e8, 1, 0, &v));
 }
 
 static void test_rtc_pm_serial(void) {
@@ -8518,6 +8546,7 @@ int main(int argc, char **argv) {
     test_pit_pic();
     test_pit_ext();
     test_pic();
+    test_serial_monitor();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

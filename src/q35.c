@@ -2641,7 +2641,7 @@ void q35_init(CPU *c, const Q35 *m) {
             prt[nprt++] = (AcpiPci){pd[k].dev, (u8)gsi(k)};
     acpi_rsdt = legacy;
     pc_rtc_local = legacy; // Windows XP takes the clock chip's time for local time
-    AcpiBlobs ab = acpi_build_tables(low, prt, nprt, ncpu, pc_hpet, battery_enabled());
+    AcpiBlobs ab = acpi_build_tables(low, prt, nprt, ncpu, pc_hpet, battery_enabled(), pc_serial3_enabled);
     battery_init();
     fw_file("etc/acpi/tables", ab.tables, ab.tables_len);
     fw_file("etc/acpi/rsdp", ab.rsdp, ab.rsdp_len);

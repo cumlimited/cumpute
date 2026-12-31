@@ -525,7 +525,7 @@ static int sum8(const u8 *p, u32 n) {
     return s & 255;
 }
 static void test_tables(const char *what, u32 lowram, const AcpiPci *pci, int npci, int ncpu, int golden) {
-    AcpiBlobs bl = acpi_build_tables(lowram, pci, npci, ncpu, 0, 0); // the golden tables have no HPET or battery
+    AcpiBlobs bl = acpi_build_tables(lowram, pci, npci, ncpu, 0, 0, 0); // the golden tables have no HPET or battery
     char nm[96];
     u32 d = tbl_at(bl.tables, bl.tables_len, "DSDT"), fadt = tbl_at(bl.tables, bl.tables_len, "FACP");
     u32 madt = tbl_at(bl.tables, bl.tables_len, "APIC"), mcfg = tbl_at(bl.tables, bl.tables_len, "MCFG");
@@ -613,7 +613,7 @@ static int has_bytes(const u8 *hay, u32 hn, const void *needle, u32 nn) {
 }
 static void test_battery_dsdt(void) {
     static const AcpiPci two[] = {{1, 17}, {31, 19}};
-    AcpiBlobs bl = acpi_build_tables(64u << 20, two, 2, 1, 0, 1);
+    AcpiBlobs bl = acpi_build_tables(64u << 20, two, 2, 1, 0, 1, 0);
     u32 d = tbl_at(bl.tables, bl.tables_len, "DSDT");
     u32 fadt = tbl_at(bl.tables, bl.tables_len, "FACP");
     u32 madt = tbl_at(bl.tables, bl.tables_len, "APIC");
@@ -702,7 +702,7 @@ static void test_battery_dsdt(void) {
     }
     check("batt-field-256bits", found_field && field_bits == BATTERY_IO_SIZE * 8);
     // Off switch produces no battery objects.
-    AcpiBlobs off = acpi_build_tables(64u << 20, two, 2, 1, 0, 0);
+    AcpiBlobs off = acpi_build_tables(64u << 20, two, 2, 1, 0, 0, 0);
     u32 od = tbl_at(off.tables, off.tables_len, "DSDT");
     u32 odn = get32(off.tables + od + 4) - 36;
     const u8 *odsdt = off.tables + od + 36;
@@ -712,12 +712,25 @@ static void test_battery_dsdt(void) {
     static const u8 nap[] = {'_', 'B', 'I', 'F', 0x08, 0xa0, 0x82, 0x01, 0x00, 'B', 'W', 'A', 'I', 0x70, 0x00, 'B', 'W', 'A', 'I', 0x5b, 0x22, 0x0b, 0x04, 0x10};
     check("batt-no-sleep", !has_bytes(dsdt, dn, "BWAI", 4));
     acpi_rsdt = 1;
-    AcpiBlobs xp = acpi_build_tables(64u << 20, two, 2, 1, 0, 1);
+    AcpiBlobs xp = acpi_build_tables(64u << 20, two, 2, 1, 0, 1, 0);
     acpi_rsdt = 0;
     u32 xd = tbl_at(xp.tables, xp.tables_len, "DSDT");
     u32 xdn = get32(xp.tables + xd + 4) - 36;
     check("batt-xp-walk", walk(xp.tables + xd + 36, xdn, widths));
     check("batt-xp-sleep", has_bytes(xp.tables + xd + 36, xdn, nap, sizeof nap));
+}
+
+static void test_serial_monitor_dsdt(void) {
+    AcpiBlobs off = acpi_build_tables(64u << 20, 0, 0, 1, 0, 0, 0);
+    u32 d = tbl_at(off.tables, off.tables_len, "DSDT");
+    const u8 *body = off.tables + d + 36;
+    u32 len = get32(off.tables + d + 4) - 36;
+    check("com3-hidden-by-default", !has_bytes(body, len, "COM3", 4));
+    AcpiBlobs on = acpi_build_tables(64u << 20, 0, 0, 1, 0, 0, 1);
+    d = tbl_at(on.tables, on.tables_len, "DSDT");
+    body = on.tables + d + 36;
+    len = get32(on.tables + d + 4) - 36;
+    check("serial-monitor-ports", has_bytes(body, len, "COM1", 4) && has_bytes(body, len, "COM2", 4) && has_bytes(body, len, "COM3", 4));
 }
 
 int main(void) {
@@ -732,6 +745,7 @@ int main(void) {
     test_tables("cfg-audio", 0x40000000u, audio, 3, 2, 0);
     test_tables("cfg-none", 0, 0, 0, MAXCPU, 0);
     test_battery_dsdt();
+    test_serial_monitor_dsdt();
     if (fails) {
         fprintf(stderr, "AML FAIL %d/%d checks failed\n", fails, checks);
         return 1;

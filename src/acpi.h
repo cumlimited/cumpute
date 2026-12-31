@@ -9,4 +9,4 @@ typedef struct {
     u32 tables_len, rsdp_len, loader_len;
 } AcpiBlobs;
 extern int acpi_rsdt; // also a table of 32-bit pointers, for systems older than ACPI 2.0's XSDT
-AcpiBlobs acpi_build_tables(u32 lowram, const AcpiPci *pci, int npci, int ncpu, int hpet, int battery); // hpet: HPET=1; battery: SF_BATTERY!=0
+AcpiBlobs acpi_build_tables(u32 lowram, const AcpiPci *pci, int npci, int ncpu, int hpet, int battery, int serial_monitor); // hpet: HPET=1; battery: SF_BATTERY!=0

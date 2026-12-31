@@ -3,6 +3,7 @@
 #include "vp.h"
 #include "guest.h"
 #include <fcntl.h>
+#include <errno.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -1316,11 +1317,49 @@ static u64 com2_irqs, com2_rx, com2_tx;
 void pc_serial_stats(void) {
     fprintf(stderr, "COM2: %llu IRQs, %llu RX bytes, %llu TX bytes\n", com2_irqs, com2_rx, com2_tx);
 }
-static struct Ua uas[2] = {[0] = {.dll = 1, .irq = 4}, [1] = {.dll = 1, .irq = 3}};
-static pthread_mutex_t ua_mu[2] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER}; // guards w/gen vs the feed threads
+static struct Ua uas[3] = {[0] = {.dll = 1, .irq = 4}, [1] = {.dll = 1, .irq = 3}, [2] = {.dll = 1, .irq = 5}};
+static pthread_mutex_t ua_mu[3] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER}; // guards w/gen vs the feed threads
+int pc_serial3_enabled;
+static int serial3_fd = -1;
+static u64 serial3_due;
+// Called before the CPU threads start (or after they stop); ownership transfers on success.
+int pc_serial3_set_fd(int fd) {
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+            return 0;
+    }
+    if (serial3_fd >= 0 && serial3_fd != fd)
+        close(serial3_fd);
+    serial3_fd = fd;
+    pc_serial3_enabled = fd >= 0;
+    serial3_due = 0;
+    return 1;
+}
+static void serial3_poll(u64 now) {
+    if (serial3_fd < 0 || (serial3_due && now < serial3_due))
+        return;
+    serial3_due = now + 10000000;
+    struct Ua *u = &uas[2];
+    if (u->mcr & 16) return; // the UART's own loopback is isolated from the host
+    u8 b[256];
+    u32 space = sizeof u->in - (u->w - u->r);
+    if (!space) return;
+    ssize_t n = read(serial3_fd, b, space < sizeof b ? space : sizeof b);
+    if (n > 0) {
+        for (ssize_t k = 0; k < n; k++) u->in[(u->w + k) % sizeof u->in] = b[k];
+        ST(u->arrival, now);
+        __atomic_store_n(&u->w, u->w + n, __ATOMIC_RELEASE);
+    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        fprintf(stderr, "serial monitor: input disconnected\n");
+        close(serial3_fd);
+        serial3_fd = -1;
+        serial3_due = 0;
+    }
+}
 static int ua_rx(int i) { // a byte is there for the guest to read; COM2 holds it while the guest tools (DTR on) lower RTS
     struct Ua *u = &uas[i];
-    return u->r != __atomic_load_n(&u->w, __ATOMIC_ACQUIRE) && (!i || (u->mcr & 3) != 1 || u->mcr & 16);
+    return u->r != __atomic_load_n(&u->w, __ATOMIC_ACQUIRE) && (i != 1 || (u->mcr & 3) != 1 || u->mcr & 16);
 }
 static u64 ua_chars(struct Ua *u, int n) {
     u32 div = u->dll | u->dlm << 8;
@@ -1330,9 +1369,9 @@ static u64 ua_chars(struct Ua *u, int n) {
 static void ua_drain(int i) {
     struct Ua *u = &uas[i];
     if (!(u->mcr & 16)) {
-        if (i)
+        if (i == 1)
             guest_rx(u->tx, u->nt), com2_tx += u->nt;
-        else
+        else if (!i)
             fwrite(u->tx, 1, u->nt, stdout), fflush(stdout);
     }
     u->nt = u->tx_due = 0;
@@ -1372,7 +1411,7 @@ static void ua_update(int i, u64 now) {
     struct Ua *u = &uas[i];
     int on = ua_pending(i, now) != 1 && u->mcr & 8;
     if (on != u->line) {
-        if (i && on)
+        if (i == 1 && on)
             com2_irqs++;
         pc_irq(u->irq, u->line = on);
     }
@@ -1407,7 +1446,7 @@ void pc_serial_in(const u8 *s, int n) { ua_feed(0, s, n); }
 int pc_serial2_in(const u8 *s, int n) { return ua_feed(1, s, n); }
 static void ua_clear(int i) { // clear the receive ring: stop any frame being fed into it, keep framing aligned
     struct Ua *u = &uas[i];
-    if (i)
+    if (i == 1)
         guest_purge_tx(); // first: once gen moves, the sender must already see the purge
     pthread_mutex_lock(&ua_mu[i]);
     __atomic_fetch_add(&u->gen, 1, __ATOMIC_SEQ_CST);
@@ -1450,9 +1489,9 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                         __atomic_store_n(&u->w, u->w + 1, __ATOMIC_RELEASE);
                     }
                     pthread_mutex_unlock(&ua_mu[i]);
-                } else if (i)
+                } else if (i == 1)
                     guest_rx(&x, 1), com2_tx++; // COM2: the guest tools channel; never blocks
-                else {
+                else if (!i) {
                     putchar(x);
                     if (x == '\n' || u->ier == 0)
                         fflush(stdout);
@@ -1476,7 +1515,7 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                 u->nt = u->tx_due = 0, u->thri = 1;
             if (x & 2) {
                 ua_clear(i);
-                if (i)
+                if (i == 1)
                     guest_parser_reset();
             }
             break;
@@ -1496,7 +1535,7 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                 *v = u->dll;
             else if (rx) {
                 *v = u->in[u->r % sizeof u->in];
-                if (i)
+                if (i == 1)
                     com2_rx++;
                 u->read_at = host_ns();
                 __atomic_store_n(&u->r, u->r + 1, __ATOMIC_RELEASE);
@@ -1657,6 +1696,7 @@ int pc_io(CPU *c, u32 port, int n, int wr, u64 *v) {
     case 0x80: return 1;
     case 0x3f8 ... 0x3ff: ua_io(0, port & 7, wr, v); return 1;
     case 0x2f8 ... 0x2ff: ua_io(1, port & 7, wr, v); return 1;
+    case 0x3e8 ... 0x3ef: if (!pc_serial3_enabled) return 0; ua_io(2, port & 7, wr, v); return 1;
     case 0x600 ... 0x603: { // status (600-601, write 1 to clear) and enables (602-603): an access touches only its own bytes
         pm_update();
         u32 all = pm1_sts | (u32)pm1_en << 16, at = port - 0x600;
@@ -1799,12 +1839,20 @@ static u64 timers(CPU *c) { // runs what is due; returns the next deadline
     ap_timer(c, now);
     if (!c->id) {
         u64 p = LD(pit[0].next), r = LD(rtc_next), h = LD(hpet.due), m = LD(pm_next), v = LD(pc_dev_due);
-        u64 a = LD(uas[0].due), b = LD(uas[1].due);
-        if (LD(devkick) || (a && a <= now) || (b && b <= now) || (p && p <= now) || (r && r <= now) || (h && h <= now) || (m && m <= now) || (v && v <= now)) {
+        u64 a = LD(uas[0].due), b = LD(uas[1].due), z = LD(uas[2].due);
+        u64 mon = serial3_due;
+        int monitor = serial3_fd >= 0;
+        if (LD(devkick) || (pc_serial3_enabled && ((z && z <= now) || (monitor && (!mon || mon <= now)))) || (a && a <= now) || (b && b <= now) || (p && p <= now) || (r && r <= now) || (h && h <= now) || (m && m <= now) || (v && v <= now)) {
             pc_lock();
             ST(devkick, 0);
             ua_update(0, now);
             ua_update(1, now);
+            if (pc_serial3_enabled) {
+                serial3_poll(now);
+                ua_update(2, now);
+                z = LD(uas[2].due);
+                mon = serial3_due;
+            }
             a = LD(uas[0].due), b = LD(uas[1].due);
             if (pc_poll)
                 pc_poll();
@@ -1821,6 +1869,8 @@ static u64 timers(CPU *c) { // runs what is due; returns the next deadline
             d = p;
         if (a && a < d) d = a;
         if (b && b < d) d = b;
+        if (pc_serial3_enabled && z && z < d) d = z;
+        if (pc_serial3_enabled && mon && mon < d) d = mon;
         if (r && r < d)
             d = r;
         if (h && h < d)
@@ -1953,14 +2003,15 @@ void pc_power_on(void) {
     memset(&io, 0, sizeof io), memset(pic, 0, sizeof pic), memset(pit, 0, sizeof pit), hpet_reset();
     for (int k = 0; k < 3; k++)
         pit[k].gate = k != 2;
-    for (int i = 0; i < 2; i++) { // bump gen under the lock first: a feeder from the old session then aborts
+    for (int i = 0; i < 3; i++) { // bump gen under the lock first: a feeder from the old session then aborts
         pthread_mutex_lock(&ua_mu[i]);
         u32 g = uas[i].gen + 1; // keep counting across the memset, or a feeder that saw gen 0 would not notice
         memset(&uas[i], 0, sizeof uas[i]);
         __atomic_store_n(&uas[i].gen, g, __ATOMIC_SEQ_CST);
-        uas[i].dll = 1, uas[i].irq = i ? 3 : 4;
+        uas[i].dll = 1, uas[i].irq = i == 2 ? 5 : i ? 3 : 4;
         pthread_mutex_unlock(&ua_mu[i]);
     }
+    serial3_due = 0;
     guest_reset();
     rtc_next = rtc_c = port61 = pm1_en = pm1_sts = pm_next = 0, pm1_cnt = 1;
     pm_top = ~0u;
