@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // make build/check_dev && build/check_dev
 #include <sys/socket.h>
+#include <sys/file.h>
+#include <termios.h>
+#include <util.h>
 #include "../src/hda.h"
 #include "../src/pc.h"
 #include "../src/q35.h"
@@ -6180,8 +6183,72 @@ static void test_serial_duplex(void) {
     run_cpu();
     check("com3-loopback-does-not-transmit", read(fds[1], &c, 1) < 0);
     eq("com3-duplex-loopback", io_in(0x3e8, 1), 'L');
+    check("com3-loopback-host-input", write(fds[1], "Q", 1) == 1);
+    now_ns += 10000000;
+    run_cpu();
+    io_out(0x3ec, 1, 8);
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-loopback-host-input-discarded", io_in(0x3ed, 1) & 1, 0);
     pc_serial3_set_fd(-1, 0);
     close(fds[1]);
+    pc_power_on();
+}
+
+static void test_serial_tty(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    int competing = open(ttyname(slave), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    check("com3-competing-open", competing >= 0);
+    if (competing >= 0) {
+        check("com3-competing-lock", flock(competing, LOCK_EX | LOCK_NB) == 0);
+        int claimed = pc_serial3_set_fd(slave, 1);
+        check("com3-reject-cooperating-owner", !claimed);
+        close(competing);
+        if (claimed) { pc_serial3_set_fd(-1, 0); close(master); return; }
+    }
+    struct termios t;
+    check("com3-pty-get", tcgetattr(slave, &t) == 0);
+    t.c_cflag |= CSTOPB;
+    cfsetspeed(&t, B9600);
+    check("com3-pty-seed", tcsetattr(slave, TCSANOW, &t) == 0);
+    check("com3-pty-attach", pc_serial3_set_fd(slave, 1));
+    check("com3-pty-settings", tcgetattr(slave, &t) == 0);
+    eq("com3-default-baud", cfgetospeed(&t), B115200);
+    eq("com3-default-8n1", t.c_cflag & (CSIZE | CSTOPB | PARENB), CS8);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'A');
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3);
+    check("com3-pty-settings-before-poll", tcgetattr(slave, &t) == 0);
+    eq("com3-queued-byte-keeps-old-baud", cfgetospeed(&t), B115200);
+    io_out(0x3e8, 1, 'B');
+    now_ns += 10000000; run_cpu();
+    char byte = 0;
+    eq("com3-pre-change-byte-delivered", read(master, &byte, 1), 1);
+    eq("com3-pre-change-byte", byte, 'A');
+    check("com3-post-change-byte-not-yet-sent", read(master, &byte, 1) < 0 && errno == EAGAIN);
+    now_ns += 10000000; run_cpu();
+    now_ns += 10000000; run_cpu();
+    check("com3-pty-settings-after-poll", tcgetattr(slave, &t) == 0);
+    eq("com3-baud-after-drain", cfgetospeed(&t), B9600);
+    eq("com3-post-change-byte-delivered", read(master, &byte, 1), 1);
+    eq("com3-post-change-byte", byte, 'B');
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 1);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    now_ns += 10000000; run_cpu();
+    check("com3-pty-settings-after-loopback", tcgetattr(slave, &t) == 0);
+    eq("com3-loopback-restores-baud", cfgetospeed(&t), B115200);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
     pc_power_on();
 }
 
@@ -8586,6 +8653,7 @@ int main(int argc, char **argv) {
     test_pic();
     test_serial_monitor();
     test_serial_duplex();
+    test_serial_tty();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

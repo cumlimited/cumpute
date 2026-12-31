@@ -1101,7 +1101,7 @@ struct MachineDetailView: View {
         let ports = MachineStore.serialPortChoices()
         let alert = NSAlert()
         alert.messageText = "Start with Serial Port"
-        alert.informativeText = "Choose one USB serial device for this boot only. The guest can read, write and change its serial settings. This can reset the device. Shut down the machine before unplugging it. Suspend is unavailable."
+        alert.informativeText = "Choose one USB serial device for this boot only. Close any other apps using it. The guest can read, write and change its serial settings. This can reset the device. Shut down the machine before unplugging it. Suspend is unavailable."
         let chooser = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 350, height: 28), pullsDown: false)
         chooser.addItem(withTitle: "No device")
         chooser.addItems(withTitles: ports.map { URL(fileURLWithPath: $0).lastPathComponent })

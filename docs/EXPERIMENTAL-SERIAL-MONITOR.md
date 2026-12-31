@@ -5,14 +5,22 @@ its console; COM2 remains the Guest Tools channel. COM3 can be used as an
 input-only monitor or a bidirectional stream. There is no device by default.
 The GUI's More > Start with Serial Port… chooser permits one USB serial
 callout device for that boot only; no selection is saved or reconnected.
-A physical device is opened exclusively and errors are reported without
-privilege escalation by the application. Guest writes and DTR/RTS changes
+The bridge uses an advisory lock to reject another cooperating session and
+requests tty exclusivity to prevent subsequent opens. Close other serial tools
+before connecting: an already-open, non-cooperating application cannot be
+excluded. Errors are reported without privilege escalation. Guest writes and DTR/RTS changes
 may affect the selected external device. Suspend/restore is unavailable
 for the connection; the original VM and firmware are not changed by a test.
 
 The bidirectional mode queues at most 16 KiB, uses nonblocking I/O and
 reports disconnection rather than silently accepting a full queue. Guest
 16550 divisor and line settings are applied to the host tty where supported.
+Changes wait behind earlier queued bytes and for the host driver to report an
+empty output queue; if the driver cannot report this, the bridge disconnects
+rather than changing settings while output may still be pending. This is not
+an independent measurement of physical transmission timing. The initial tty
+configuration is 115200 8N1 with hardware flow control disabled. Local UART
+loopback discards host input and reapplies guest line settings on exit.
 Modem control is attempted on supported host drivers; unsupported DTR/RTS
 is reported in the VM log. The supported USB callout name filter is not
 exhaustive. There is no promise of automatic hardware flow control, break,
@@ -22,7 +30,11 @@ USB vendor commands or firmware update compatibility.
 
 - Device tests exercise a synthetic input pipe, UART loopback, isolation
   from the two existing UARTs and bidirectional socketpair data (including
-  FIFO and non-FIFO writes). AML tests cover the optional COM3 device.
+  FIFO and non-FIFO writes). Additional socketpair and host pseudo-terminal
+  regressions cover loopback input isolation, advisory contention, inherited
+  stop bits, and byte ordering across a line-setting change. These do not
+  measure physical baud timing or USB adapter driver behavior. AML tests cover
+  the optional COM3 device.
 - Both current and classic frontends build. The current native UI was
   opened against an isolated placeholder VM: More > Start with Serial
   Port… opened the one-time chooser, default No device; Cancel left it

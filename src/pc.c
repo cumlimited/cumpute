@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
 #include <termios.h>
 #include <pthread.h>
 #include <mach/mach_time.h>
@@ -1326,11 +1327,20 @@ static int serial3_fd = -1, serial3_transmit, serial3_tty, serial3_modem_warned;
 static u64 serial3_due;
 static u8 serial3_out[16384];
 static u32 serial3_r, serial3_w;
+// A line change is a barrier in the byte stream, not an immediate tty ioctl.
+struct Serial3Line { u32 at, div; u8 lcr; };
+static struct Serial3Line serial3_lines[32];
+static unsigned serial3_lr, serial3_lw;
+static u32 serial3_div = 1;
+static u8 serial3_lcr = 3;
+static int serial3_host_dirty;
 static void serial3_disconnect(const char *reason) {
     fprintf(stderr, "serial COM3: %s\n", reason);
     if (serial3_fd >= 0) close(serial3_fd);
     ST(serial3_fd, -1);
     serial3_r = serial3_w = 0;
+    serial3_lr = serial3_lw = 0;
+    serial3_host_dirty = 0;
     ST(serial3_due, 0);
 }
 // Ownership transfers only on success. Called before the CPU threads start (or after they stop).
@@ -1341,6 +1351,23 @@ int pc_serial3_set_fd(int fd, int transmit) {
             fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
             return 0;
         (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+        if (isatty(fd)) {
+            struct termios t;
+            // Advisory flock also coordinates independent Essplode sessions.
+            // TIOCEXCL prevents later opens; neither can evict an existing, unlocked client.
+            if (flock(fd, LOCK_EX | LOCK_NB)) return 0;
+            if (tcgetattr(fd, &t) || ioctl(fd, TIOCEXCL)) {
+                flock(fd, LOCK_UN); return 0;
+            }
+            cfmakeraw(&t);
+            t.c_cflag &= ~(CSIZE | CSTOPB | PARENB | PARODD | CRTSCTS | CDTR_IFLOW | CDSR_OFLOW | MDMBUF | HUPCL);
+            t.c_cflag |= CS8 | CLOCAL | CREAD;
+            t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+            if (cfsetspeed(&t, B115200) || tcsetattr(fd, TCSANOW, &t)) {
+                int err = errno;
+                ioctl(fd, TIOCNXCL); flock(fd, LOCK_UN); errno = err; return 0;
+            }
+        }
     }
     if (serial3_fd >= 0 && serial3_fd != fd) close(serial3_fd);
     ST(serial3_fd, fd);
@@ -1348,7 +1375,10 @@ int pc_serial3_set_fd(int fd, int transmit) {
     serial3_transmit = !!transmit;
     serial3_tty = fd >= 0 && isatty(fd);
     serial3_modem_warned = 0;
+    serial3_div = 1; serial3_lcr = 3;
     serial3_r = serial3_w = 0;
+    serial3_lr = serial3_lw = 0;
+    serial3_host_dirty = 0;
     ST(serial3_due, 0);
     return 1;
 }
@@ -1362,22 +1392,70 @@ static void serial3_send(const u8 *b, int n) {
     ST(serial3_due, host_ns());
     pc_kick();
 }
+static int serial3_apply_line(struct Serial3Line line);
 static void serial3_line(struct Ua *u) {
     if (!serial3_transmit || !serial3_tty || serial3_fd < 0 || (u->lcr & 128) || (u->mcr & 16)) return;
     u32 div = u->dll | u->dlm << 8;
+    u8 lcr = u->lcr & 63;
     if (!div) return;
-    struct termios t;
-    if (tcgetattr(serial3_fd, &t)) { serial3_disconnect("cannot read line settings"); return; }
-    t.c_cflag &= ~(CSIZE | CSTOPB | PARENB | PARODD);
-    static const tcflag_t sizes[] = {CS5, CS6, CS7, CS8};
-    t.c_cflag |= sizes[u->lcr & 3];
-    if (u->lcr & 4) t.c_cflag |= CSTOPB;
-    if (u->lcr & 8) { t.c_cflag |= PARENB; if (!(u->lcr & 16)) t.c_cflag |= PARODD; }
-    if (u->lcr & 32 || ((u->lcr & 7) == 4)) {
+    if ((lcr & 40) == 40 || ((lcr & 7) == 4)) {
         serial3_disconnect("unsupported mark/space parity or 1.5 stop bits"); return;
     }
-    if (cfsetspeed(&t, 115200 / div) || tcsetattr(serial3_fd, TCSANOW, &t))
-        serial3_disconnect("line configuration unsupported");
+    if (serial3_lr != serial3_lw) {
+        struct Serial3Line *last = &serial3_lines[(serial3_lw - 1) % 32];
+        if (last->div == div && last->lcr == lcr) return;
+        if (last->at == serial3_w) { last->div = div; last->lcr = lcr; return; }
+    } else {
+        if (serial3_div == div && serial3_lcr == lcr) return;
+        if (serial3_r == serial3_w && serial3_apply_line((struct Serial3Line){serial3_w, div, lcr}) != 0) return;
+    }
+    if (serial3_lw - serial3_lr == 32) {
+        serial3_disconnect("too many pending line changes"); return;
+    }
+    serial3_lines[serial3_lw++ % 32] = (struct Serial3Line){serial3_w, div, lcr};
+    ST(serial3_due, host_ns());
+    pc_kick();
+}
+static int serial3_apply_line(struct Serial3Line line) {
+    if (serial3_div == line.div && serial3_lcr == line.lcr) return 1;
+    // Never block the VM's device lock waiting for a slow or stalled tty.
+    if (serial3_host_dirty) {
+        int pending;
+        if (ioctl(serial3_fd, TIOCOUTQ, &pending)) {
+            serial3_disconnect("cannot verify host output drained before line change"); return -1;
+        }
+        if (pending) return 0;
+    }
+    struct termios t;
+    if (tcgetattr(serial3_fd, &t)) { serial3_disconnect("cannot read line settings"); return -1; }
+    t.c_cflag &= ~(CSIZE | CSTOPB | PARENB | PARODD);
+    static const tcflag_t sizes[] = {CS5, CS6, CS7, CS8};
+    t.c_cflag |= sizes[line.lcr & 3];
+    if (line.lcr & 4) t.c_cflag |= CSTOPB;
+    if (line.lcr & 8) { t.c_cflag |= PARENB; if (!(line.lcr & 16)) t.c_cflag |= PARODD; }
+    if (cfsetspeed(&t, 115200 / line.div) || tcsetattr(serial3_fd, TCSANOW, &t)) {
+        serial3_disconnect("line configuration unsupported"); return -1;
+    }
+    serial3_div = line.div; serial3_lcr = line.lcr;
+    serial3_host_dirty = 0;
+    return 1;
+}
+static void serial3_discard_input(void) {
+    if (serial3_fd < 0) return;
+    if (serial3_tty) {
+        if (tcflush(serial3_fd, TCIFLUSH)) serial3_disconnect("cannot flush loopback input");
+        return;
+    }
+    // Synthetic pipes/socketpairs have no tty flush. Bound work under the device lock.
+    u8 b[256];
+    for (unsigned i = 0; i < 16; ++i) {
+        ssize_t n = read(serial3_fd, b, sizeof b);
+        if (n > 0) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n < 0 && errno == EINTR) continue;
+        serial3_disconnect("input disconnected"); return;
+    }
+    serial3_disconnect("loopback input could not be discarded safely");
 }
 static void serial3_modem(struct Ua *u) {
     if (!serial3_transmit || !serial3_tty || serial3_fd < 0 || (u->mcr & 16)) return;
@@ -1396,16 +1474,25 @@ static void serial3_poll(u64 now) {
     if (serial3_fd < 0 || (LD(serial3_due) && now < LD(serial3_due))) return;
     ST(serial3_due, now + 10000000);
     struct Ua *u = &uas[2];
+    if (serial3_lr != serial3_lw && serial3_lines[serial3_lr % 32].at == serial3_r) {
+        int applied = serial3_apply_line(serial3_lines[serial3_lr % 32]);
+        if (applied <= 0) return;
+        ++serial3_lr;
+    }
     if (serial3_transmit && serial3_r != serial3_w) {
         u32 first = serial3_r % sizeof serial3_out, count = serial3_w - serial3_r;
+        if (serial3_lr != serial3_lw) {
+            u32 before = serial3_lines[serial3_lr % 32].at - serial3_r;
+            if (count > before) count = before;
+        }
         if (count > sizeof serial3_out - first) count = sizeof serial3_out - first;
-        ssize_t n = write(serial3_fd, serial3_out + first, count);
-        if (n > 0) serial3_r += n;
+        ssize_t n = count ? write(serial3_fd, serial3_out + first, count) : 0;
+        if (n > 0) { serial3_r += n; if (serial3_tty) serial3_host_dirty = 1; }
         else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             serial3_disconnect("output disconnected"); return;
         }
     }
-    if (u->mcr & 16) return; // the UART's own loopback is isolated from the host
+    if (u->mcr & 16) { serial3_discard_input(); return; } // loopback isolates the receiver from host input
     u8 b[256];
     u32 space = sizeof u->in - (u->w - u->r);
     if (!space) return;
@@ -1592,6 +1679,10 @@ static void ua_io(int i, int r, int wr, u64 *v) {
                 ua_drain(i);
             int changed = u->mcr ^ (x & 31);
             u->mcr = x & 31;
+            if (i == 2 && (changed & 16)) {
+                serial3_discard_input();
+                if (!(u->mcr & 16)) serial3_line(u);
+            }
             if (i == 2 && (changed & 19)) serial3_modem(u);
             break;
         case 7: u->scr = x; break;
@@ -2082,6 +2173,7 @@ void pc_power_on(void) {
     }
     ST(serial3_due, 0);
     serial3_r = serial3_w = 0;
+    serial3_lr = serial3_lw = 0;
     guest_reset();
     rtc_next = rtc_c = port61 = pm1_en = pm1_sts = pm_next = 0, pm1_cnt = 1;
     pm_top = ~0u;

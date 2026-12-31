@@ -298,19 +298,12 @@ static int serial_monitor_open(const char *path, int transmit) {
     int fd = open(path, (transmit ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { perror("serial monitor: open"); return 0; }
     struct stat st;
-    struct termios t;
-    if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) {
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode) || !isatty(fd)) {
         fprintf(stderr, "serial monitor: not a character device\n");
         close(fd); return 0;
     }
-    if (tcgetattr(fd, &t)) { perror("serial monitor: inspect termios"); close(fd); return 0; }
-    if (ioctl(fd, TIOCEXCL)) { perror("serial monitor: exclusive access"); close(fd); return 0; }
-    cfmakeraw(&t);
-    t.c_cflag |= CLOCAL | CREAD;
-    t.c_cflag &= ~(CRTSCTS | HUPCL);
-    t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
-    if (cfsetspeed(&t, B115200) || tcsetattr(fd, TCSANOW, &t) || !pc_serial3_set_fd(fd, transmit)) {
-        perror("serial monitor: configure"); close(fd); return 0;
+    if (!pc_serial3_set_fd(fd, transmit)) {
+        perror("serial monitor: claim/configure"); close(fd); return 0;
     }
     fprintf(stderr, "serial COM3: %s\n", transmit ? "bidirectional, guest-controlled line settings" : "115200 8N1, input only");
     return 1;
