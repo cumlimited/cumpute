@@ -2811,6 +2811,37 @@ final class MachineManager: ObservableObject {
         }
     }
 
+    /// Backup work is mutually exclusive with start, duplicate and snapshot operations.
+    func exportBackup(_ machine: Machine, to archive: URL, completion: @escaping (Result<Void, Error>) -> Void) {
+        do { try ensureDuplicateAllowed(machine) }
+        catch { completion(.failure(error)); return }
+        let store = self.store, folder = machine.folder, id = machine.id
+        busyMachineIDs.insert(id)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try store.exportBackup(folder: folder, to: archive) }
+            DispatchQueue.main.async {
+                self?.busyMachineIDs.remove(id)
+                completion(result)
+            }
+        }
+    }
+
+    @Published private(set) var importingBackup = false
+
+    func importBackup(from archive: URL, completion: @escaping (Result<Machine, Error>) -> Void) {
+        guard !importingBackup else { completion(.failure(EssplodeError.message("A backup import is already in progress."))); return }
+        importingBackup = true
+        let store = self.store
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try store.importBackup(from: archive) }
+            DispatchQueue.main.async {
+                self?.importingBackup = false
+                self?.reload() // a volume-flush warning may follow successful publication
+                completion(result)
+            }
+        }
+    }
+
     private func ensureDuplicateAllowed(_ machine: Machine) throws {
         guard machine.isAppSupport else {
             throw EssplodeError.message("Only machines in Application Support can be duplicated.")

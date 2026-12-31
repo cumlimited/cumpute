@@ -280,6 +280,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         return .terminateLater
     }
 
+    @objc private func importBackup(_ sender: Any?) {
+        guard !manager.importingBackup else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import VM"
+        panel.message = "Choose a portable Essplode backup. A new, stopped machine will be created."
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let archive = panel.url else { return }
+        let progress = NSAlert()
+        progress.messageText = "Importing VM…"
+        progress.informativeText = "Checking the backup and restoring its disks. Large backups can take a while."
+        // Keep the app responsive and prevent another import until finished.
+        let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 20))
+        spinner.style = .bar
+        spinner.isIndeterminate = true
+        progress.accessoryView = spinner
+        spinner.startAnimation(nil)
+        let parent = NSApp.keyWindow
+        var pending: Result<Machine, Error>?
+        func showResult(_ result: Result<Machine, Error>) {
+            switch result {
+            case .failure(let error): showErrorAlert(error)
+            case .success(let machine):
+                let alert = NSAlert()
+                alert.messageText = "VM imported"
+                alert.informativeText = machine.name + " is ready in your machine library. No existing machine was replaced."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            }
+        }
+        if let parent {
+            progress.beginSheetModal(for: parent) { _ in
+                if let result = pending { showResult(result) }
+            }
+        }
+        manager.importBackup(from: archive) { result in
+            if let parent, progress.window.sheetParent === parent {
+                pending = result
+                parent.endSheet(progress.window)
+            } else { showResult(result) }
+        }
+    }
+
     @objc private func newMachine(_ sender: Any?) {
         NotificationCenter.default.post(name: .cumputeNewMachine, object: nil)
     }
@@ -399,6 +443,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let newItem = NSMenuItem(title: "New Machine…", action: #selector(newMachine(_:)), keyEquivalent: "n")
         newItem.target = self
         fileMenu.addItem(newItem)
+        let importItem = NSMenuItem(title: "Import VM…", action: #selector(importBackup(_:)), keyEquivalent: "")
+        importItem.target = self
+        fileMenu.addItem(importItem)
         let library = NSMenuItem(title: "Show Machine Library in Finder", action: #selector(showLibrary(_:)), keyEquivalent: "")
         library.target = self
         fileMenu.addItem(library)

@@ -1,0 +1,156 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d "${TMPDIR%/}/check_backup.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/main.swift" <<'SWIFT'
+import Foundation
+import Darwin
+import CryptoKit
+
+let fm = FileManager.default
+let base = URL(fileURLWithPath: CommandLine.arguments[1])
+let machine = base.appendingPathComponent("source")
+let library = base.appendingPathComponent("library")
+try fm.createDirectory(at: machine, withIntermediateDirectories: true)
+let disk = machine.appendingPathComponent("disk.img")
+let extra = machine.appendingPathComponent("extra.img")
+let vars = machine.appendingPathComponent("vars.fd")
+let archive = base.appendingPathComponent("Windows.essplodevm")
+let store = MachineStore()
+try store.createDisk(at: disk, size: "1G")
+let marker = Data("Essplode backup test".utf8)
+let f = try FileHandle(forWritingTo: disk)
+try f.seek(toOffset: 500*1024*1024)
+try f.write(contentsOf: marker)
+try f.close()
+try Data("secondary".utf8).write(to: extra)
+try Data("firmware".utf8).write(to: vars)
+try Data("private log fixture".utf8).write(to: machine.appendingPathComponent("log.txt"))
+try fm.createDirectory(at: machine.appendingPathComponent("snapshots"), withIntermediateDirectories: true)
+
+var settings = MachineSettings()
+settings.name = "Windows Test"
+settings.os = "Windows 11"
+settings.disk2 = extra.path
+settings.shares = ["/unsafe/host/path"]
+settings.cd = "/old/installer.iso"
+settings.startAtLogin = true
+try store.saveSettings(settings, folder: machine)
+let original = try Data(contentsOf: machine.appendingPathComponent("machine.json"))
+func rejects(_ name: String, _ body: () throws -> Void) {
+    do { try body(); fatalError("accepted " + name) } catch { print("rejected " + name) }
+}
+try store.exportBackup(folder: machine, to: archive)
+let bytes = try fm.attributesOfItem(atPath: archive.path)[.size] as! NSNumber
+precondition(bytes.int64Value < 2*1024*1024, "archive not sparse")
+let restored = try store.importBackup(from: archive, into: library)
+let restoredDisk = restored.folder.appendingPathComponent("disk.img")
+let restoredFH = try FileHandle(forReadingFrom: restoredDisk)
+let restoredSize = try restoredFH.seekToEnd()
+precondition(restoredSize == 1024*1024*1024)
+try restoredFH.seek(toOffset: 500*1024*1024)
+let readMarker = try restoredFH.read(upToCount: marker.count)
+precondition(readMarker == marker)
+try restoredFH.close()
+let size = store.diskUsage(restoredDisk)!
+precondition(size.used < 2*1024*1024)
+let fallback = base.appendingPathComponent("fallback.img")
+let copyFD = open(disk.path, O_RDONLY)
+precondition(copyFD >= 0)
+try VMBackup.copySparse(from: copyFD, to: fallback)
+close(copyFD)
+let fallbackUsage = store.diskUsage(fallback)!
+precondition(fallbackUsage.capacity == 1024*1024*1024 && fallbackUsage.used < 2*1024*1024)
+let fallbackReader = try FileHandle(forReadingFrom: fallback)
+try fallbackReader.seek(toOffset: 500*1024*1024)
+let fallbackMarker = try fallbackReader.read(upToCount: marker.count)
+precondition(fallbackMarker == marker)
+try fallbackReader.close()
+
+let restoredExtra = try Data(contentsOf: restored.folder.appendingPathComponent("disk2.img"))
+precondition(restoredExtra == Data("secondary".utf8))
+let restoredVars = try Data(contentsOf: restored.folder.appendingPathComponent("vars.fd"))
+precondition(restoredVars == Data("firmware".utf8))
+let cfg = store.loadSettings(folder: restored.folder)
+precondition(cfg.disk2 == "disk2.img" && cfg.shares.isEmpty && cfg.cd == nil && !cfg.startAtLogin)
+precondition(!fm.fileExists(atPath: restored.folder.appendingPathComponent("log.txt").path))
+precondition(!fm.fileExists(atPath: restored.folder.appendingPathComponent("snapshots").path))
+let after = try Data(contentsOf: machine.appendingPathComponent("machine.json"))
+precondition(original == after)
+let second = try store.importBackup(from: archive, into: library)
+precondition(second.folder != restored.folder)
+try fm.createSymbolicLink(atPath: library.appendingPathComponent("Windows Test (3)").path, withDestinationPath: "missing")
+let third = try store.importBackup(from: archive, into: library)
+precondition(third.name == "Windows Test (4)", "do not replace or fail on a dangling name")
+
+rejects("existing archive") { try store.exportBackup(folder: machine, to: archive) }
+let corrupt = base.appendingPathComponent("corrupt.essplodevm")
+try fm.copyItem(at: archive, to: corrupt)
+let cf = try FileHandle(forWritingTo: corrupt)
+try cf.seek(toOffset: 512)
+try cf.write(contentsOf: Data([55,66,77]))
+try cf.close()
+let countBefore = try fm.contentsOfDirectory(atPath: library.path).count
+rejects("corrupt archive") { _ = try store.importBackup(from: corrupt, into: library) }
+let truncated = base.appendingPathComponent("truncated.essplodevm")
+try fm.copyItem(at: archive, to: truncated)
+let partial = try FileHandle(forWritingTo: truncated)
+let last = try partial.seekToEnd()
+try partial.truncate(atOffset: last - 1)
+try partial.close()
+rejects("truncated archive") { _ = try store.importBackup(from: truncated, into: library) }
+
+// Synthetic archives with valid checksums but unexpected content must still
+// be rejected. This checksum is for corruption detection, not authentication.
+func fixtureArchive(_ fixture: URL, members: [String], name: String) throws -> URL {
+    let output = base.appendingPathComponent(name + ".essplodevm")
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+    task.arguments = ["-cf", output.path, "--format", "pax", "--no-mac-metadata", "-C", fixture.path] + members
+    try task.run()
+    task.waitUntilExit()
+    precondition(task.terminationStatus == 0)
+    let data = try Data(contentsOf: output)
+    let fh = try FileHandle(forWritingTo: output)
+    try fh.seekToEnd()
+    try fh.write(contentsOf: Data("EssplodeVM1\n".utf8) + Data(SHA256.hash(data: data)))
+    try fh.close()
+    return output
+}
+let fixture = base.appendingPathComponent("fixture")
+try fm.createDirectory(at: fixture, withIntermediateDirectories: true)
+try Data([1]).write(to: fixture.appendingPathComponent("disk.img"))
+try Data([2]).write(to: fixture.appendingPathComponent("vars.fd"))
+try store.saveSettings(settings, folder: fixture)
+try Data([3]).write(to: fixture.appendingPathComponent("unexpected.txt"))
+let unexpected = try fixtureArchive(fixture, members: ["disk.img", "vars.fd", "machine.json", "unexpected.txt"], name: "unexpected")
+rejects("unexpected member") { _ = try store.importBackup(from: unexpected, into: library) }
+let incomplete = try fixtureArchive(fixture, members: ["disk.img", "machine.json"], name: "no-vars")
+rejects("missing firmware") { _ = try store.importBackup(from: incomplete, into: library) }
+let mismatch = try fixtureArchive(fixture, members: ["disk.img", "vars.fd", "machine.json"], name: "settings-mismatch")
+rejects("settings and members mismatch") { _ = try store.importBackup(from: mismatch, into: library) }
+try fm.removeItem(at: fixture.appendingPathComponent("disk.img"))
+try fm.createSymbolicLink(atPath: fixture.appendingPathComponent("disk.img").path, withDestinationPath: "unexpected.txt")
+let link = try fixtureArchive(fixture, members: ["disk.img", "vars.fd", "machine.json"], name: "link")
+rejects("non-regular member") { _ = try store.importBackup(from: link, into: library) }
+let fifo = base.appendingPathComponent("fifo.essplodevm")
+precondition(mkfifo(fifo.path, 0o600) == 0)
+alarm(3)
+rejects("non-regular input") { _ = try store.importBackup(from: fifo, into: library) }
+alarm(0)
+let countAfter = try fm.contentsOfDirectory(atPath: library.path).count
+precondition(countBefore == countAfter)
+let lock = open(disk.path, O_RDONLY)
+precondition(flock(lock, LOCK_EX | LOCK_NB) == 0)
+rejects("locked VM") { try store.exportBackup(folder: machine, to: base.appendingPathComponent("locked.essplodevm")) }
+close(lock)
+try Data().write(to: machine.appendingPathComponent("suspend.sfs"))
+rejects("suspended VM") { try store.exportBackup(folder: machine, to: base.appendingPathComponent("suspended.essplodevm")) }
+print("check_backup: ok (portable sparse roundtrip, corruption, collision, locking)")
+SWIFT
+swiftc -module-cache-path "$tmp/cache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
+ "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$tmp/main.swift" \
+ $(test ! -f "$root/app/Backup.swift" || printf '%s' "$root/app/Backup.swift") -framework ServiceManagement -framework IOKit -o "$tmp/check"
+"$tmp/check" "$tmp"

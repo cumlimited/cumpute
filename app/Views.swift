@@ -1057,6 +1057,8 @@ struct MachineDetailView: View {
                                     : "Start \(machine.name) from the disc in its CD drive, this time only") { start(bootFromCD: true) })
             let off = machine.isAppSupport && !busy
             end.append(MoreItem(title: "Duplicate", enabled: off && machine.settings.suspended != true) { duplicate() })
+            end.append(MoreItem(title: "Export VM…", enabled: off && !suspended && machine.settings.image == nil && machine.settings.installing != true && machine.settings.settingUp != true,
+                                help: "Portable backup of the current powered-off machine, without snapshots.") { exportBackup() })
             if suspended { end.append(MoreItem(title: "Discard Suspended State", enabled: !busy, risky: true) { confirmDiscard = true }) }
             end.append(MoreItem(title: "Delete Machine…", enabled: off, risky: true) { onDelete() })
         }
@@ -1103,6 +1105,28 @@ struct MachineDetailView: View {
     private var hasBootableCD: Bool {
         let s = machine.settings
         return s.image == nil && [s.cd, s.cd2, s.cd3, s.cd4].contains { !($0 ?? "").isEmpty }
+    }
+
+    private func exportBackup() {
+        let panel = NSSavePanel()
+        panel.title = "Export VM"
+        panel.message = "Includes virtual disks and settings, not snapshots, suspended memory or installer media. The file is not encrypted."
+        panel.nameFieldStringValue = machine.name + ".essplodevm"
+        panel.allowedContentTypes = [UTType(filenameExtension: "essplodevm") ?? .data]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        manager.exportBackup(machine, to: url) { result in
+            switch result {
+            case .failure(let error): showErrorAlert(error)
+            case .success:
+                let alert = NSAlert()
+                alert.messageText = "VM exported"
+                alert.informativeText = "The portable backup was saved as " + url.lastPathComponent + "."
+                alert.addButton(withTitle: "Show in Finder")
+                alert.addButton(withTitle: "OK")
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            }
+        }
     }
 
     private func duplicate() {

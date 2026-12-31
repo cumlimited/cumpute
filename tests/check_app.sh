@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' 0 1 2 15
 if [ "${CHECK_CLI_ONLY:-0}" = 1 ]; then
     app="$tmp/check_cli"
     swiftc -D CHECK_CLI -module-cache-path "$root/build/ModuleCache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
-        "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$root/app/main.swift" \
+        "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$root/app/Backup.swift" "$root/app/main.swift" \
         -framework ServiceManagement -framework IOKit -o "$app"
     export CUM_PUTE_SUPERFAST="$root/build/Essplode.app/Contents/MacOS/superfast"
 fi
@@ -1066,7 +1066,7 @@ do {
 }
 SWIFT
 swiftc -D DEBUG -module-cache-path "$root/build/ModuleCache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
-    "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$tmp/main.swift" \
+    "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$root/app/Backup.swift" "$tmp/main.swift" \
     -framework ServiceManagement -framework IOKit -o "$tmp/check_store"
 cc -O2 -x c - -o "$tmp/Essplode" <<'C'
 #include <unistd.h>
@@ -1212,7 +1212,7 @@ do {
 SWIFT
 mkdir -p "$tmp/usage-support" "$tmp/usage-repo" "$tmp/usage"
 swiftc -module-cache-path "$root/build/ModuleCache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
-    "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$tmp/usage-main/main.swift" \
+    "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$root/app/Backup.swift" "$tmp/usage-main/main.swift" \
     -framework ServiceManagement -framework IOKit -o "$tmp/check_usage"
 cc -O2 -o "$tmp/live_writer" "$root/tests/live_writer.c"
 CHECK_WRITER="$tmp/live_writer" CHECK_TMP="$tmp/usage/machine" CUM_PUTE_SUPPORT="$tmp/usage-support" CUM_PUTE_REPO="$tmp/usage-repo" CUM_PUTE_SUPERFAST="$repo/build/superfast" "$tmp/check_usage"

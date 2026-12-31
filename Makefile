@@ -255,6 +255,7 @@ test: $(FWLOGO_TEST) build/resume.x86 app check_sm3 check_geo check_nine all bui
 	sh tests/check_setup.sh
 	sh tests/check_fw.sh
 	sh tests/check_app.sh
+	sh tests/check_backup.sh
 	sh tests/check_linux.sh
 	sh tests/check_vars.sh
 	sh tests/check_windows_old.sh
