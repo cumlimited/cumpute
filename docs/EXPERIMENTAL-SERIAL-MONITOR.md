@@ -36,9 +36,16 @@ USB vendor commands or firmware update compatibility.
   serial device. PowerShell sent ESSPLODE_TEST_123 + LF, the host recorded
   the exact 18 bytes and sent ESSPLODE_REPLY_456 + LF, and PowerShell read
   ESSPLODE_REPLY_456. The original VM's disk and vars metadata were unchanged.
+- Physical CH343 (USB Single Serial, 1a86:55d3) with only TXD and RXD
+  jumpered: direct macOS loopback at 115200 passed. With the unmodified
+  branch engine and a disposable Windows 11 x64 VM, the guest opened
+  COM3 at 115200 and at 9600, wrote and read an identical text line at
+  each setting, and compared a 512-byte binary sequence at 9600:
+  `Bytes=512; Match=True`. This verifies the actual two-way path
+  through the physical adapter. Actual line timing, other settings
+  and DTR/RTS voltages were not independently measured. No device
+  firmware was modified.
 - The general app test initially could not find host firmware. A staged
   official firmware fixture progressed to the shared-screen check, which
   the sandbox denied. Do not claim a fully green app suite from this run.
-- Real physical bidirectional data, baud/line settings, DTR/RTS and
-  disconnect behaviour need hardware-loopback validation before claiming
-  support for USB UART devices or opening an upstream production PR.
+- Other USB UART models, independent measurement of physical line settings and modem signals, Linux guest behaviour, and unplug/replug need additional validation. A CH343 loopback is not a firmware-update test or proof of arbitrary USB passthrough.
