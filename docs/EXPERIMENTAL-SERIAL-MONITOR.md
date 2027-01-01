@@ -13,8 +13,10 @@ may affect the selected external device. Suspend/restore is unavailable
 for the connection; the original VM and firmware are not changed by a test.
 
 The bidirectional mode queues at most 16 KiB, uses nonblocking I/O and
-reports disconnection rather than silently accepting a full queue. Guest
-16550 divisor and line settings are applied to the host tty where supported.
+reports disconnection rather than silently accepting a full queue. All host
+tty calls run on a dedicated worker thread, outside the VM's device lock, so
+a stalled adapter or USB driver cannot freeze the guest. Guest 16550 divisor
+and line settings are applied to the host tty where supported.
 Changes wait behind earlier queued bytes and for the host driver to report an
 empty output queue; if the driver cannot report this, the bridge disconnects
 rather than changing settings while output may still be pending. This is not
@@ -32,9 +34,10 @@ USB vendor commands or firmware update compatibility.
   from the two existing UARTs and bidirectional socketpair data (including
   FIFO and non-FIFO writes). Additional socketpair and host pseudo-terminal
   regressions cover loopback input isolation, advisory contention, inherited
-  stop bits, and byte ordering across a line-setting change. These do not
-  measure physical baud timing or USB adapter driver behavior. AML tests cover
-  the optional COM3 device.
+  stop bits, and byte ordering across a line-setting change. A threaded
+  socketpair test exercises the worker wakeup, receive and disconnect paths
+  with real waits. These do not measure physical baud timing or USB adapter
+  driver behavior. AML tests cover the optional COM3 device.
 - Both current and classic frontends build. The current native UI was
   opened against an isolated placeholder VM: More > Start with Serial
   Port… opened the one-time chooser, default No device; Cancel left it

@@ -2,6 +2,7 @@
 // make build/check_dev && build/check_dev
 #include <sys/socket.h>
 #include <sys/file.h>
+#include <poll.h>
 #include <termios.h>
 #include <util.h>
 #include "../src/hda.h"
@@ -6105,6 +6106,7 @@ static void test_pic(void) {
 
 static char com2clip[64];
 static int com2n;
+void pc_serial3_test_auto(int on);
 static void com2_cb(const char *s) { snprintf(com2clip, sizeof com2clip, "%s", s); com2n++; }
 static u8 cmos_r(u8 reg) {
     u64 v = reg;
@@ -6249,6 +6251,43 @@ static void test_serial_tty(void) {
     eq("com3-loopback-restores-baud", cfgetospeed(&t), B115200);
     pc_serial3_set_fd(-1, 0);
     close(master);
+    pc_power_on();
+}
+
+static void test_serial_threaded(void) {
+    // Exercise the production serial worker loop with real waits rather than
+    // the simulated clock the other COM3 tests use.
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-threaded-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_auto(1);
+    check("com3-threaded-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'T');
+    struct pollfd p = {.fd = fds[1], .events = POLLIN};
+    check("com3-threaded-tx-ready", poll(&p, 1, 1000) == 1);
+    char b = 0;
+    eq("com3-threaded-tx-read", read(fds[1], &b, 1), 1);
+    eq("com3-threaded-tx-byte", b, 'T');
+    check("com3-threaded-reply-write", write(fds[1], "R", 1) == 1);
+    int got = 0;
+    for (int i = 0; i < 1000 && !got; i++) {
+        if (io_in(0x3ed, 1) & 1) got = 1; // COM3 line status: data ready
+        else usleep(1000);
+    }
+    check("com3-threaded-rx-ready", got);
+    eq("com3-threaded-rx-byte", io_in(0x3e8, 1), 'R');
+    close(fds[1]);
+    int off = 0;
+    for (int i = 0; i < 1000 && !off; i++) {
+        if (!io_in(0x3ee, 1)) off = 1;
+        else usleep(1000);
+    }
+    check("com3-threaded-disconnect", off);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
     pc_power_on();
 }
 
@@ -8654,6 +8693,7 @@ int main(int argc, char **argv) {
     test_serial_monitor();
     test_serial_duplex();
     test_serial_tty();
+    test_serial_threaded();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);
