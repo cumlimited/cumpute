@@ -1063,6 +1063,47 @@ do {
     manager.reload()
     precondition(store.loadSettings(folder: legacyDir).settingUp == nil, "missing owner line must allow finishRun")
     precondition(store.readPid(folder: legacyDir) == nil, "missing owner line must remove pid file on finishRun")
+
+    // One backup job at a time: a second export or import is refused while the
+    // first is running, and cancelling keeps the job listed until its worker
+    // finishes, so the menu stays disabled and no second sheet can overlap.
+    let busyRoot = fake.folder.deletingLastPathComponent().deletingLastPathComponent() // $tmp/support
+    let busySrc = machinesRoot.appendingPathComponent("BusySource", isDirectory: true)
+    try FileManager.default.createDirectory(at: busySrc, withIntermediateDirectories: true)
+    try store.createDisk(at: busySrc.appendingPathComponent("disk.img"), size: "64M")
+    try Data("vars\n".utf8).write(to: busySrc.appendingPathComponent("vars.fd"))
+    var bs = MachineSettings(); bs.name = "BusySource"; bs.os = "Windows 11"
+    try store.saveSettings(bs, folder: busySrc)
+    let busyMachine = Machine(id: busySrc.path, name: "BusySource", os: "Windows 11", folder: busySrc, isAppSupport: true, settings: bs)
+    let busyMgr = MachineManager()
+    let job1 = VMBackup.Job("Export"), job2 = VMBackup.Job("Import")
+    let exported = busyRoot.appendingPathComponent("busy.essplodevm")
+    var firstDone = false, firstFailed = "", secondExport = "", secondImport = ""
+    busyMgr.exportBackup(busyMachine, to: exported, job: job1) { result in
+        if case .success = result { firstDone = true }
+        else { firstFailed = "\(result)" }
+    }
+    precondition(busyMgr.backupBusy, "export must mark backups busy")
+    busyMgr.exportBackup(busyMachine, to: busyRoot.appendingPathComponent("busy2.essplodevm"), job: job2) { result in
+        if case .failure(let error) = result { secondExport = error.localizedDescription }
+    }
+    busyMgr.importBackup(from: exported, job: job2) { result in
+        if case .failure(let error) = result { secondImport = error.localizedDescription }
+    }
+    precondition(secondExport.contains("Another backup"), "second export was not refused: \(secondExport)")
+    precondition(secondImport.contains("Another backup"), "import was not refused: \(secondImport)")
+    let deadline = Date().addingTimeInterval(20)
+    while !firstDone && firstFailed.isEmpty && Date() < deadline { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+    precondition(firstDone, "export did not finish: \(firstFailed)")
+    precondition(!busyMgr.backupBusy, "backup slot freed after the worker finished")
+    // Cancelling keeps the job listed until its worker finishes cleaning up.
+    let job3 = VMBackup.Job("Export")
+    busyMgr.exportBackup(busyMachine, to: busyRoot.appendingPathComponent("busy3.essplodevm"), job: job3) { _ in }
+    busyMgr.cancelBackups()
+    precondition(busyMgr.backupBusy, "cancelled job stays listed until its worker finishes")
+    let cancelDeadline = Date().addingTimeInterval(20)
+    while busyMgr.backupBusy && Date() < cancelDeadline { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05)) }
+    precondition(!busyMgr.backupBusy, "cancelled job freed the slot after cleanup")
 }
 SWIFT
 swiftc -D DEBUG -module-cache-path "$root/build/ModuleCache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \

@@ -122,6 +122,10 @@ enum VMBackup {
                     try? fm.removeItem(at: marker)
                     continue
                 }
+                // Keep the marker while the folder's parent is missing too: an
+                // external drive may simply not be connected at this launch.
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.deletingLastPathComponent().path, isDirectory: &isDir), isDir.boolValue else { continue }
                 if !fm.fileExists(atPath: url.path) {
                     try? fm.removeItem(at: marker)
                     continue

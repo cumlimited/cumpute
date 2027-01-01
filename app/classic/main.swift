@@ -266,24 +266,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             "\n\nQuit Now stops waiting. Machines that are still saving will continue in the background."
         alert.addButton(withTitle: "Quit Now")
         guard let window else { return .terminateNow }
-        var parent = window
-        while let sheet = parent.attachedSheet { parent = sheet }
+        // A cancelled backup's progress sheet closes while we wait for suspend;
+        // attach this alert to the window instead, where it queues behind that
+        // sheet and stays on screen with its Quit Now button.
+        let parent = backupSheetParent(window)
         parent.makeKeyAndOrderFront(nil)
-        alert.beginSheetModal(for: parent) { _ in
+        var replied = false
+        func replyQuit() {
+            guard !replied else { return }
+            replied = true
             sender.reply(toApplicationShouldTerminate: true)
         }
+        alert.beginSheetModal(for: parent) { _ in replyQuit() }
         manager.suspendForQuit(targets) {
             DispatchQueue.main.async {
-                if let parent = alert.window.sheetParent {
-                    parent.endSheet(alert.window)
-                }
+                if parent.sheets.contains(alert.window) { parent.endSheet(alert.window) }
+                replyQuit() // also covers a sheet still queued when the suspend finished
             }
         }
         return .terminateLater
     }
 
     @objc private func importBackup(_ sender: Any?) {
-        guard !manager.importingBackup else { return }
+        guard !manager.backupBusy, !terminating else { return }
+        // Import works with the main window closed; open it first so the
+        // progress sheet and its Cancel button have a window to attach to.
+        if let window, !window.isVisible || window.isMiniaturized { showWindow(nil) }
         let panel = NSOpenPanel()
         panel.title = "Import VM"
         panel.message = "Choose a portable Essplode backup. A new, stopped machine will be created."
@@ -306,7 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         runBackupProgress(title: "Importing VM…",
                           message: "Checking the backup and restoring its disks. Large backups can take a while.",
-                          job: job,
+                          job: job, parent: window.map(backupSheetParent),
                           start: { done in self.manager.importBackup(from: archive, job: job, completion: done) },
                           completion: showResult)
     }
@@ -342,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     /// With the Mac's Reduce Motion on, only Off is offered: the liquid stands still whatever was chosen.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(importBackup(_:)) { return !manager.backupBusy && !terminating } // one backup job at a time
         if item.action == #selector(setDarkLook(_:)) {
             item.state = item.representedObject as? String == (UserDefaults.standard.string(forKey: DarkLook.key) ?? DarkLook.liquid.rawValue) ? .on : .off
         }
