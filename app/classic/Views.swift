@@ -16,6 +16,44 @@ func showErrorAlert(_ error: Error) {
     alert.runModal()
 }
 
+func isBackupCancelled(_ error: Error) -> Bool {
+    if case EssplodeError.cancelled = error { return true }
+    return false
+}
+
+/// Runs a backup operation while showing an indeterminate progress sheet with
+/// a Cancel button. Cancelling terminates tar and lets the worker clean up.
+func runBackupProgress<T>(title: String, message: String, job: VMBackup.Job,
+                          start: @escaping (@escaping (Result<T, Error>) -> Void) -> Void,
+                          completion: @escaping (Result<T, Error>) -> Void) {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = message
+    alert.addButton(withTitle: "Cancel")
+    let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 20))
+    spinner.style = .bar
+    spinner.isIndeterminate = true
+    alert.accessoryView = spinner
+    spinner.startAnimation(nil)
+    var parent = NSApp.keyWindow
+    while let sheet = parent?.attachedSheet { parent = sheet }
+    var finished = false
+    func finish(_ result: Result<T, Error>) {
+        guard !finished else { return }
+        finished = true
+        if let parent, alert.window.sheetParent === parent { parent.endSheet(alert.window) }
+        completion(result)
+    }
+    if let parent {
+        alert.beginSheetModal(for: parent) { _ in
+            if !finished { job.cancel() }
+        }
+    }
+    start { result in
+        DispatchQueue.main.async { finish(result) }
+    }
+}
+
 func gbText(_ mb: Int) -> String { mb % 1024 == 0 ? "\(mb / 1024) GB" : "\(mb) MB" }
 
 func releaseLabel(_ value: String) -> String {
@@ -1114,9 +1152,15 @@ struct MachineDetailView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "essplodevm") ?? .data]
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        manager.exportBackup(machine, to: url) { result in
+        let job = VMBackup.Job("Export")
+        runBackupProgress(title: "Exporting VM…",
+                          message: "Checking and writing the portable backup. Large backups can take a while.",
+                          job: job,
+                          start: { done in manager.exportBackup(machine, to: url, job: job, completion: done) },
+                          completion: { result in
             switch result {
-            case .failure(let error): showErrorAlert(error)
+            case .failure(let error):
+                if !isBackupCancelled(error) { showErrorAlert(error) }
             case .success:
                 let alert = NSAlert()
                 alert.messageText = "VM exported"
@@ -1125,7 +1169,7 @@ struct MachineDetailView: View {
                 alert.addButton(withTitle: "OK")
                 if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
-        }
+        })
     }
 
     private func duplicate() {

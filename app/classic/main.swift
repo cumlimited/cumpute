@@ -79,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        VMBackup.cleanupStale(in: Paths.machinesDir)
         // Screenshot testing only: CUM_PUTE_UI_APPEARANCE=dark|light pins the appearance at launch.
         if let appearanceName = ProcessInfo.processInfo.environment["CUM_PUTE_UI_APPEARANCE"]?.lowercased() {
             if appearanceName == "dark" { NSApp.appearance = NSAppearance(named: .darkAqua) }
@@ -254,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if ClassicLook.changing { return .terminateNow }
+        manager.cancelBackups()
         if terminating { return .terminateLater }
         let targets = manager.runningMachinesToSuspendOnQuit()
         guard !targets.isEmpty else { return .terminateNow }
@@ -289,20 +291,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let archive = panel.url else { return }
-        let progress = NSAlert()
-        progress.messageText = "Importing VM…"
-        progress.informativeText = "Checking the backup and restoring its disks. Large backups can take a while."
-        // Keep the app responsive and prevent another import until finished.
-        let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 20))
-        spinner.style = .bar
-        spinner.isIndeterminate = true
-        progress.accessoryView = spinner
-        spinner.startAnimation(nil)
-        let parent = NSApp.keyWindow
-        var pending: Result<Machine, Error>?
+        let job = VMBackup.Job("Import")
         func showResult(_ result: Result<Machine, Error>) {
             switch result {
-            case .failure(let error): showErrorAlert(error)
+            case .failure(let error):
+                if !isBackupCancelled(error) { showErrorAlert(error) }
             case .success(let machine):
                 let alert = NSAlert()
                 alert.messageText = "VM imported"
@@ -311,17 +304,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 alert.runModal()
             }
         }
-        if let parent {
-            progress.beginSheetModal(for: parent) { _ in
-                if let result = pending { showResult(result) }
-            }
-        }
-        manager.importBackup(from: archive) { result in
-            if let parent, progress.window.sheetParent === parent {
-                pending = result
-                parent.endSheet(progress.window)
-            } else { showResult(result) }
-        }
+        runBackupProgress(title: "Importing VM…",
+                          message: "Checking the backup and restoring its disks. Large backups can take a while.",
+                          job: job,
+                          start: { done in self.manager.importBackup(from: archive, job: job, completion: done) },
+                          completion: showResult)
     }
 
     @objc private func newMachine(_ sender: Any?) {

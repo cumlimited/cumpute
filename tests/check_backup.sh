@@ -37,6 +37,7 @@ settings.disk2 = extra.path
 settings.shares = ["/unsafe/host/path"]
 settings.cd = "/old/installer.iso"
 settings.startAtLogin = true
+settings.shareClipboard = true
 try store.saveSettings(settings, folder: machine)
 let original = try Data(contentsOf: machine.appendingPathComponent("machine.json"))
 func rejects(_ name: String, _ body: () throws -> Void) {
@@ -74,7 +75,7 @@ precondition(restoredExtra == Data("secondary".utf8))
 let restoredVars = try Data(contentsOf: restored.folder.appendingPathComponent("vars.fd"))
 precondition(restoredVars == Data("firmware".utf8))
 let cfg = store.loadSettings(folder: restored.folder)
-precondition(cfg.disk2 == "disk2.img" && cfg.shares.isEmpty && cfg.cd == nil && !cfg.startAtLogin)
+precondition(cfg.disk2 == "disk2.img" && cfg.shares.isEmpty && cfg.cd == nil && !cfg.startAtLogin && !cfg.shareClipboard)
 precondition(!fm.fileExists(atPath: restored.folder.appendingPathComponent("log.txt").path))
 precondition(!fm.fileExists(atPath: restored.folder.appendingPathComponent("snapshots").path))
 let after = try Data(contentsOf: machine.appendingPathComponent("machine.json"))
@@ -86,6 +87,45 @@ let third = try store.importBackup(from: archive, into: library)
 precondition(third.name == "Windows Test (4)", "do not replace or fail on a dangling name")
 
 rejects("existing archive") { try store.exportBackup(folder: machine, to: archive) }
+let cancelled = VMBackup.Job("Export")
+cancelled.cancel()
+rejects("cancelled export") { try store.exportBackup(folder: machine, to: base.appendingPathComponent("cancelled.essplodevm"), job: cancelled) }
+precondition(!fm.fileExists(atPath: base.appendingPathComponent("cancelled.essplodevm").path))
+let sleeper = VMBackup.Job("Sleep")
+let sleeping = Process()
+sleeping.executableURL = URL(fileURLWithPath: "/bin/sleep")
+sleeping.arguments = ["30"]
+try sleeper.spawn(sleeping)
+sleeper.cancel()
+sleeping.waitUntilExit()
+precondition(!sleeping.isRunning)
+// A stale staging folder is removed on the next launch, but one still locked
+// by a live process is left alone.
+let stale = library.appendingPathComponent(".essplode-backup-stale", isDirectory: true)
+try fm.createDirectory(at: stale, withIntermediateDirectories: true)
+try Data("stale staging".utf8).write(to: stale.appendingPathComponent("disk.img"))
+VMBackup.cleanupStale(in: library)
+precondition(!fm.fileExists(atPath: stale.path))
+let live = library.appendingPathComponent(".essplode-backup-live", isDirectory: true)
+try fm.createDirectory(at: live, withIntermediateDirectories: true)
+let liveFD = open(live.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+precondition(liveFD >= 0 && flock(liveFD, LOCK_EX | LOCK_NB) == 0)
+VMBackup.cleanupStale(in: library)
+precondition(fm.fileExists(atPath: live.path))
+flock(liveFD, LOCK_UN)
+close(liveFD)
+VMBackup.cleanupStale(in: library)
+precondition(!fm.fileExists(atPath: live.path))
+// Staging on a destination volume is found through the registry even when it
+// is outside the machine library.
+let external = base.appendingPathComponent(".essplode-backup-external", isDirectory: true)
+try fm.createDirectory(at: external, withIntermediateDirectories: true)
+let registry = base.appendingPathComponent("support/backup-staging", isDirectory: true)
+try fm.createDirectory(at: registry, withIntermediateDirectories: true)
+let stageMarker = registry.appendingPathComponent("external.stage")
+try Data(external.path.utf8).write(to: stageMarker)
+VMBackup.cleanupStale(in: library)
+precondition(!fm.fileExists(atPath: external.path) && !fm.fileExists(atPath: stageMarker.path))
 let corrupt = base.appendingPathComponent("corrupt.essplodevm")
 try fm.copyItem(at: archive, to: corrupt)
 let cf = try FileHandle(forWritingTo: corrupt)
@@ -153,4 +193,4 @@ SWIFT
 swiftc -module-cache-path "$tmp/cache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
  "$root/app/Models.swift" "$root/app/ClassicLook.swift" "$root/app/OldName.swift" "$root/app/ShaCrypt.swift" "$root/app/HaikuDisk.swift" "$root/app/WindowsDisc.swift" "$root/app/Live.swift" "$root/app/Store.swift" "$tmp/main.swift" \
  $(test ! -f "$root/app/Backup.swift" || printf '%s' "$root/app/Backup.swift") -framework ServiceManagement -framework IOKit -o "$tmp/check"
-"$tmp/check" "$tmp"
+CUM_PUTE_SUPPORT="$tmp/support" "$tmp/check" "$tmp"

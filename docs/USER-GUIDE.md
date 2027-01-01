@@ -300,13 +300,15 @@ are not included.
 
 To restore, choose **File → Import VM…** and select the archive. Essplode verifies
 the checksum and creates a separate, stopped machine in the library; it never
-replaces an existing machine. Shared folders, port forwarding, USB, microphone
-and automatic login startup are disabled in the restored copy. Reattach any
-needed ISO and host folders explicitly. The UEFI variables and extra disks travel with
+replaces an existing machine. Shared folders, clipboard sharing, port forwarding,
+USB, microphone and automatic login startup are disabled in the restored copy.
+Reattach any needed ISO and host folders explicitly. The UEFI variables and extra disks travel with
 the backup. Export requires an installed, non-suspended machine created by
 Essplode. The destination volume must support exclusive renames and file
 flushing; Essplode checks before copying large data. Exports and restores have
-been tested on APFS.
+been tested on APFS. A progress sheet can be cancelled, and quitting Essplode
+stops any running archive tool; leftover temporary folders are removed the next
+time the app opens.
 
 ## Suspend and resume
 
