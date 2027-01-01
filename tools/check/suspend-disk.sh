@@ -38,7 +38,7 @@ c() { [ -p "$C" ] && [ ! -s build/$N.exit ] && printf '%s\n' "$1" 1<> "$C"; slee
 w() { i=0; while [ $i -lt "$2" ] && ! grep -q "$1" "$H/out.txt"; do sleep 1; i=$((i+1)); done; grep -q "$1" "$H/out.txt"; }
 fail() { echo "suspend with a second disk ($1): FAIL"; exit 1; }
 REUSE=0 boot
-i=0; while [ $i -lt 120 ] && ! grep -aq 'guest tools: connected' build/$N.txt 2>/dev/null; do sleep 1; i=$((i+1)); done; sleep 15
+i=0; while [ $i -lt 120 ] && ! grep -aq 'guest tools: connected' build/$N.txt 2>/dev/null; do sleep 1; i=$((i+1)); done; . "$D/ubuntu-up.sh"; ubuntu_up "$SF/build/$N.up.ppm"
 for try in 1 2 3; do # Ubuntu's welcome window may come up over the terminal and take what is typed
   c 'key +1d +38 14 -38 -1d' 6; c 'type sudo -n sh /mnt/Mac/guest.sh prep'; c 'key 1c'; w 'writing\|no disk' 20 && break
 done

@@ -9,7 +9,8 @@
 // Type 3 returns the batch ID after the Shell finishes copying from WebDAV.
 // Type 5, from the Mac, is UTC as a little-endian u64 Unix millisecond count; set the system clock if it differs by more than 2 s.
 // Type 8, from the Mac, is "X Y" in screen pixels for SetCursorPos; the other way, an
-// empty frame every 3 s says we can do that. Type 12, from the Mac, is a staged batch ID
+// empty frame every second says we can do that, and "0" instead that we cannot now: Windows shows
+// a desktop that is not ours (its permission question, the lock screen), or an administrator's program is in front. Type 12, from the Mac, is a staged batch ID
 // and names like type 2 without coordinates: we put those files on the Windows clipboard
 // as CF_HDROP (plus Preferred DropEffect = copy) and answer type 3 only when that
 // clipboard entry is replaced. Type 9, from us, is the cursor picture:
@@ -240,6 +241,11 @@ i32 RegSetValueExW(HANDLE, LPCWSTR, DWORD, DWORD, const void *, DWORD);
 i32 RegDeleteValueW(HANDLE, LPCWSTR);
 i32 RegCloseKey(HANDLE);
 BOOL GetCursorInfo(CURSORINFO *);
+HANDLE OpenInputDesktop(DWORD, BOOL, DWORD);
+HANDLE GetThreadDesktop(DWORD);
+BOOL GetUserObjectInformationW(HANDLE, int, LPVOID, DWORD, DWORD *);
+BOOL CloseDesktop(HANDLE);
+DWORD GetCurrentThreadId(void);
 BOOL GetIconInfo(HCURSOR, ICONINFO *);
 BOOL SystemParametersInfoW(UINT, UINT, LPVOID, UINT);
 HDC CreateCompatibleDC(HDC);
@@ -1364,11 +1370,44 @@ static int extract_cursor(HCURSOR hc, u16 *w, u16 *h, u16 *hx, u16 *hy) {
         DeleteObject(ii.hbmColor);
     return ok;
 }
+// Is the desktop on the screen ours? SetCursorPos and GetCursorInfo reach no other: not the one of Windows' permission
+// question or sign-in screen, which we may not even open, nor a screen saver's.
+static int our_desktop(void) {
+    WCHAR here[64], shown[64];
+    DWORD n;
+    HANDLE d = OpenInputDesktop(0, FALSE, 1); // DESKTOP_READOBJECTS
+    if (!d) return 0;
+    int ok = GetUserObjectInformationW(d, 2, shown, sizeof shown, &n) && // UOI_NAME
+             GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 2, here, sizeof here, &n);
+    CloseDesktop(d);
+    return !ok || !lstrcmpiW(here, shown);
+}
+static void send_hello(int off) { // "I place the pointer", or "0": not now. Only cursor_thread sends it, so an old one never comes last
+    char *f = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, 6);
+    if (!f) return;
+    f[0] = off, f[4] = TYPE_POS, f[5] = '0';
+    queue_frame(f, 5 + off);
+}
+static volatile int refused; // Windows did not let us place the pointer: a program with more rights is in front (an administrator's)
 static DWORD cursor_thread(LPVOID a) {
     (void)a;
     HCURSOR last = NULL;
-    int sent = -1, refresh = 0;
-    for (;;) {
+    int sent = -1, refresh = 0, away = 0, off = 0; // away: another desktop is on the screen; off: we cannot place the pointer
+    DWORD told = GetTickCount() - 1000;
+    for (int n = 0;; n++) {
+        POINT at;
+        if (n % 4 == 0 && away == our_desktop()) away = !away, sent = -1;
+        if (n % 4 == 0 && !away && refused && GetCursorPos(&at) && SetCursorPos(at.x, at.y)) refused = 0; // where it is already
+        // At once when it changes, or the Mac waits for a pointer that stays put; and every second, in case it fell back to nudging.
+        if (off != (away || refused) || GetTickCount() - told >= 1000) {
+            off = away || refused;
+            told = GetTickCount();
+            send_hello(off);
+        }
+        if (away) {
+            Sleep(16);
+            continue;
+        }
         // The host may have restored or reopened COM2 while the handle stayed the same.
         if (++refresh == 188) refresh = 0, sent = -1;
         CURSORINFO ci;
@@ -1394,15 +1433,13 @@ static DWORD cursor_thread(LPVOID a) {
     }
     return 0;
 }
-static DWORD hello_thread(LPVOID a) { // "I place the pointer": again every few seconds, in case the Mac fell back to nudging
+static DWORD hello_thread(LPVOID a) { // "I take pictures from the shared folder", every second
     (void)a;
     for (;;) {
-        for (int i = 0; i < 2; i++) {
-            char *f = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, 5);
-            if (f) {
-                f[4] = i ? TYPE_POS : TYPE_IMGSHARE;
-                queue_frame(f, 5);
-            }
+        char *f = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, 5);
+        if (f) {
+            f[4] = TYPE_IMGSHARE;
+            queue_frame(f, 5);
         }
         Sleep(1000);
     }
@@ -1543,7 +1580,7 @@ static void deliver(void) {
         }
         if (k == 1) {
             if (neg) v[1] = -v[1];
-            SetCursorPos(v[0], v[1]);
+            if (!SetCursorPos(v[0], v[1])) refused = 1;
         }
         return;
     }

@@ -8,7 +8,7 @@ enum ClassicLook {
     static let key = "classicLook"
     static var on: Bool { program != nil && UserDefaults.standard.bool(forKey: key) }
     private static let program: String? = {
-        guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("Essplode-classic").path else { return nil }
+        guard let path = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("EssplodeView").path else { return nil }
         return FileManager.default.isExecutableFile(atPath: path) ? path : nil
     }()
     /// The app quits only to come back in its other look: no machine is suspended for that.

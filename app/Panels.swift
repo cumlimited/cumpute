@@ -475,6 +475,12 @@ struct SettingsPanel: View {
     private var coresValue: Binding<Double> {
         Binding(get: { Double(draft.cores) }, set: { draft.cores = Int($0.rounded()) })
     }
+    private var additionalCoresValue: Binding<Bool> {
+        Binding(get: { draft.allowAdditionalCores }, set: { enabled in
+            draft.allowAdditionalCores = enabled
+            draft.cores = min(draft.maximumCores, draft.cores)
+        })
+    }
     private var memorySlider: Binding<Double> { // GB, snapping to 512 MB; writes the same draft.memory (MB) as before
         Binding(get: { Double(draft.memory) / 1024 }, set: { draft.memory = clampMemoryMB(Int(($0 * 2).rounded()) * 512) })
     }
@@ -520,11 +526,27 @@ struct SettingsPanel: View {
         PanelRow("Name") { PanelField("Name", text: nameText) }
             .disabled(!machine.isAppSupport || running) // win/ and win11/ keep their fixed names
         PanelRow("Cores") {
-            if Host.performanceCores > 1 {
-                Slider(value: coresValue, in: 1...Double(Host.performanceCores)).frame(width: 200).accessibilityLabel("Cores")
+            VStack(alignment: .trailing, spacing: 6) {
+                HStack {
+                    if draft.maximumCores > 1 {
+                        Slider(value: coresValue, in: 1...Double(draft.maximumCores), step: 1).frame(width: 200).accessibilityLabel("Cores")
+                    }
+                    Text("\(draft.cores)").monospacedDigit().frame(width: 58, alignment: .trailing)
+                }
+                if Host.coreLimit(allowAdditionalCores: true) > Host.performanceCores || draft.allowAdditionalCores {
+                    HStack(spacing: 6) {
+                        Toggle("Allow more cores (experimental)", isOn: additionalCoresValue)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12.5))
+                            .help(Host.coreLimitHelp)
+                        Image(systemName: "info.circle")
+                            .help(Host.coreLimitHelp)
+                            .accessibilityLabel(Host.coreLimitHelp)
+                    }
+                }
             }
-            Text("\(draft.cores)").monospacedDigit().frame(width: 58, alignment: .trailing)
         }
+        .help(Host.coreLimitHelp)
         .disabled(locked)
         PanelRow("Memory", Double(draft.memory) > Double(Host.physicalMemoryMB) * 0.6 ? "That leaves \(gbText(max(0, Host.physicalMemoryMB - draft.memory))) for macOS and your other apps." : nil) {
             Slider(value: memorySlider, in: 2...max(2, Double(Host.maxMemoryMB) / 1024)).frame(width: 200).accessibilityLabel("Memory") // snaps in the binding: no tick row

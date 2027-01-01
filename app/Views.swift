@@ -224,7 +224,7 @@ struct MachineScreenCard: View {
                 }
                 if running, let pid = live ?? (shownLive?.id == machine.id ? shownLive?.pid : nil) { LiveScreenView(pid: pid, paused: covered) }
                 if darkLook != .clean {
-                    LeakCover(engine: engine, name: machine.name, detail: detail, picture: running ? nil : screenshot ?? StarArt.picture)
+                    LeakCover(engine: engine, name: machine.name, detail: detail, picture: running ? nil : screenshot ?? StarArt.picture, still: screenshot ?? StarArt.picture)
                 } else if !running || installing != nil {
                     BlackCover(name: machine.name, detail: detail, level: running ? installing : nil)
                 }
@@ -589,7 +589,7 @@ struct ContentView: View {
                 PanelStage(engine: engine, look: look, box: panel == .new ? g.tallPanel : g.panel) { content(of: panel) }
                     .id(panel)
             }
-            if look != .clean { BurstLayer(engine: engine) }
+            if look != .clean { ShatterLayer(engine: engine).allowsHitTesting(false).accessibilityHidden(true) }
         }
         .onAppear {
             engine.look = look; engine.update(state)

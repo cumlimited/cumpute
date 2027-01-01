@@ -18,11 +18,12 @@ swiftc ${SPARKLE:+-F $SPARKLE -framework Sparkle -Xlinker -rpath -Xlinker @execu
     -framework AppKit -framework SwiftUI -framework UniformTypeIdentifiers -framework ServiceManagement -framework IOKit -framework AVFoundation \
     -o "$APP/Contents/MacOS/Essplode"
 # The app as it looked under its earlier name (app/ClassicLook.swift): the same code but for the window.
-shared=$(ls app/*.swift | grep -vE '^app/(Leak|Panels|Screens|Views|main)\.swift$')
+shared=$(ls app/*.swift | grep -vE '^app/(Leak|Panels|Screens|Shatter[A-Za-z]*|Views|main)\.swift$')
 [ -n "${UPDATE_TEST:-}" ] || swiftc ${SPARKLE:+-F $SPARKLE -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks} \
     -module-cache-path build/ModuleCache -disable-sandbox -O -swift-version 5 -target arm64-apple-macos27.2 app/classic/*.swift $shared \
     -framework AppKit -framework SwiftUI -framework UniformTypeIdentifiers -framework ServiceManagement -framework IOKit -framework AVFoundation \
-    -o "$APP/Contents/MacOS/Essplode-classic"
+    -Xlinker -sectcreate -Xlinker __DATA -Xlinker __mark -Xlinker app/classic.png \
+    -o "$APP/Contents/MacOS/EssplodeView" # with the pearl C of the earlier look inside
 cp build/superfast "$APP/Contents/MacOS/superfast"
 strip -S "$APP/Contents/MacOS/superfast" 2>/dev/null # debug information names the folders of the Mac that built it
 cp app/Info.plist "$APP/Contents/Info.plist"
@@ -30,7 +31,6 @@ cp app/Info.plist "$APP/Contents/Info.plist"
 build=$(git rev-list --count HEAD 2>/dev/null) && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build" "$APP/Contents/Info.plist"
 sips -z 512 512 app/icon.png --out "$APP/Contents/Resources/icon.png" >/dev/null # the art for the sidebar and the empty screen card
 cp app/mark.png "$APP/Contents/Resources/mark.png" # the chrome star without a background
-cp app/classic.png "$APP/Contents/Resources/classic.png" # the pearl C of the earlier look (app/ClassicLook.swift)
 cp app/wordmark.svg "$APP/Contents/Resources/wordmark.svg" # the name in the logo's lettering
 # The icon is app/AppIcon.icon (Icon Composer). macOS 26 and later draw it in the style the user chose: light, dark, clear or tinted;
 # older ones get flat pictures of the light look, which actool adds. actool comes with Xcode, not with the command line tools; without
@@ -75,7 +75,7 @@ code=build/edk2-x86_64-code-cumpute.fd
 # Always the Essplode-branded firmware (make build/edk2-x86_64-code-cumpute.fd): never the stock TianoCore boot logo.
 [ -f "$code" ] || { echo "missing $code: run make build/edk2-x86_64-code-cumpute.fd (or make app)" >&2; exit 1; }
 cp "$code" "$APP/Contents/Resources/edk2-x86_64-code.fd"
-[ ! -f build/ovmf-classic.fd ] || cp build/ovmf-classic.fd "$APP/Contents/Resources/edk2-x86_64-code-classic.fd" # the earlier look's boot logo (make ovmf)
+[ ! -f build/ovmf-classic.fd ] || cp build/ovmf-classic.fd "$APP/Contents/Resources/edk2-x86_64-code-b.fd" # the earlier look's boot logo (make ovmf)
 cp LICENSE THIRD-PARTY.md TRADEMARKS.md "$APP/Contents/Resources/" # the GPL asks that its text comes with the program
 cp tools/fw/edk2-License.txt "$APP/Contents/Resources/edk2-License.txt" # BSD-2-Clause-Patent: its conditions travel with the binary
 # SeaBIOS starts 64-bit Windows XP. It is a program of its own (LGPL): its licence and source travel with it, or it stays out.
@@ -127,8 +127,8 @@ if [ -n "$SPARKLE" ]; then
     done
 fi
 sign "$APP/Contents/MacOS/superfast"
-[ ! -f "$APP/Contents/MacOS/Essplode-classic" ] || # with the app's own identifier: macOS then gives both looks the same permissions
-    sign "$APP/Contents/MacOS/Essplode-classic" --identifier "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")"
+[ ! -f "$APP/Contents/MacOS/EssplodeView" ] || # with the app's own identifier: macOS then gives both looks the same permissions
+    sign "$APP/Contents/MacOS/EssplodeView" --identifier "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")"
 sign "$APP"
 codesign --verify --deep --strict "$APP"
 if [ -n "$DMG" ]; then

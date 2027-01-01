@@ -2,6 +2,19 @@
 
 What changed in Essplode, newest first. It was called Cumpute until 1.0 Public Beta.
 
+## 1.0 Public Beta 7
+
+- Starting a machine breaks a pane of real glass, and stopping it puts the pane back together.
+- Motion is more even: the machine's screen refresh now follows your Mac's display. Before, unlucky timing could hide up to a fifth of the pictures a
+  program drew.
+- Some 3D games run smoother in Windows 10 and 11: Slots & Daggers now mostly holds 60 frames per second. Install the guest tools again to get the
+  new 3D driver.
+- The mouse works right away when Windows asks for permission (Yes or No), and while a program runs as an administrator. It used to get stuck
+  for about a second at a time. Install the guest tools again in a Windows you already have.
+- The "Test Mode" text in the corner of Windows 10 and 11 can be hidden: open "Hide Test Mode Text" on the guest tools disc.
+- A machine can use more cores than your Mac has performance cores (up to 8), as an experiment: Settings, "Allow more cores". Thanks to Szymon Kocot.
+- Windows switches between programs with less work for your Mac's processor, which makes games a little faster.
+
 ## 1.0 Public Beta 6
 
 - Essplode looks for a new version each time you open it, not just once a day.

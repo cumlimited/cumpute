@@ -29,6 +29,7 @@ void q35_native(int w, int h, int pct); // the window's size, for our Windows dr
 int q35_native_due(void);      // once after our driver starts: ask again, since the largest size depends on the driver
 int q35_follows(void);          // our driver follows that size
 u32 q35_hz(void);               // refresh rate from HZ (default 60)
+void q35_display_tick(u64 at, u64 period); // the Mac's display: its last refresh and its period in ns; the guest's refresh follows it
 void q35_mouse(int dx, int dy, int wheel, int buttons);
 int q35_cd(const char *path);  // first CD drive, NULL ejects; returns an errno value or zero
 int q35_cd2(const char *path); // second CD drive (port 2), NULL ejects; returns an errno value or zero

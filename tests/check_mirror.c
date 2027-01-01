@@ -3,6 +3,7 @@
 // the guest's tables would refuse, and neither may a TLB that saw only the invalidations the switch asked for. Random
 // tables with every page size, random changes to them, accesses, INVLPGs and switches between address spaces.
 #include "../src/mmu.h"
+#include "../src/space.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,16 @@ static void change(void) {
         t[i] ^= (u64[]){PTE_W, PTE_U, PTE_A, PTE_D, PTE_P, PTE_NX}[rnd(6)]; // one bit
     else
         t[i] = entry(l);
+}
+static void change_above(u64 va) { // one bit on the way to a page that the mirror may have, the page's own entry included
+    u64 t = c->cr3 & PTE_PA, *e;
+    for (int l = 3, to = rnd(4);; l--) {
+        e = &((u64 *)(c->ram + t))[va >> (12 + 9 * l) & 511];
+        if (l == to || !(*e & PTE_P) || (l < 3 && *e & PTE_PS))
+            break;
+        t = *e & PTE_PA;
+    }
+    *e ^= (u64[]){PTE_W, PTE_U, PTE_A}[rnd(3)];
 }
 static int allowed(u64 va, u64 leaf) { // written apart from the walk under test
     u64 t = c->cr3 & PTE_PA, w = 1, u = 1, e;
@@ -123,6 +134,53 @@ static void access(void) {
             break;
         }
 }
+/* The hash that stands for a region's entries has to change with them, also when several pages change in the same way. */
+static long hashes(int rounds) {
+    static __attribute__((aligned(16))) u64 s[512], g[512], was[512];
+    long same = 0;
+    for (int n = 0; n < rounds; n++) {
+        u64 lines = 0, seed[2] = {0x1234000 | 6, 0}, one = ((u64)rnd(1 << 20) << 12) | 0x67;
+        for (int k = 1 + rnd(3); k; k--)
+            lines |= 1ull << rnd(64);
+        seed[1] = lines;
+        int kind = rnd(4);
+        for (int i = 0; i < 512; i++) // the same frame everywhere, a run of frames, some, or none
+            g[i] = kind == 0 ? one : kind == 1 ? one + i * 4096ull : kind == 2 && !rnd(3) ? one ^ (u64)rnd(4096) << 12 : 0;
+        for (int i = 0; i < 512; i++) // what the mirror has for them
+            s[i] = g[i] ? A_LEAF | A_NG | A_EL0 | 3 | (g[i] & PTE_PA) : 0;
+        memcpy(was, g, sizeof g);
+        Same w = {PTE_PA, PTE_P | PTE_A, PTE_P | PTE_A, A_EL0, A_RO, PTE_PA | A_EL0 | A_RO, A_RO, A_NG, {seed[0], seed[1]}, 0};
+        u64 all = same_groups(s, g, lines, &w), h = hash_groups(g, lines, seed);
+        if (h != w.hash || (kind < 2 && all != lines))
+            same++, printf("check_mirror: the two ways to hash differ\n");
+        u64 bit = 1ull << rnd(64), x, by = rnd(1 << 20);
+        int a = rnd(8), b = rnd(8), len = 1 + rnd(8), what = rnd(6), all8 = rnd(2);
+        for (u64 m = lines; m; m = all8 ? m & (m - 1) : 0) { // the first group, or the same in each
+            u64 *p = g + __builtin_ctzll(m) * 8, *last = g + (63 - __builtin_clzll(lines)) * 8;
+            if (what == 0) // unmapped
+                for (int i = a; i < a + len && i < 8; i++)
+                    p[i] = 0;
+            else if (what == 1) // the same bit in all
+                for (int i = a; i < a + len && i < 8; i++)
+                    p[i] ^= bit;
+            else if (what == 2) // other frames
+                for (int i = a; i < a + len && i < 8; i++)
+                    p[i] ^= by << 12;
+            else if (what == 3) // two pages changed places
+                x = p[a], p[a] = p[b], p[b] = x;
+            else if (what == 4) // two pairs did
+                for (int i = 0; i < 2; i++)
+                    x = p[i + (a & 6)], p[i + (a & 6)] = p[i + (b & 6)], p[i + (b & 6)] = x;
+            else { // two groups did
+                for (int i = 0; i < 8; i++)
+                    x = p[i], p[i] = last[i], last[i] = x;
+                break;
+            }
+        }
+        same += memcmp(was, g, sizeof g) && hash_groups(g, lines, seed) == h;
+    }
+    return same;
+}
 int main(int argc, char **argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 12;
     c = calloc(1, E_SIZE);
@@ -141,8 +199,11 @@ int main(int argc, char **argv) {
         for (int step = 0; step < (wide ? 60 : 400); step++) {
             for (int n = rnd(wide ? 60000 : 300); n; n--)
                 access();
-            for (int n = rnd(3) ? rnd(12) : 0; n; n--)
-                change();
+            int calm = !rnd(4); // two switches with nothing else, or one bit, between them
+            if (calm)
+                mmu_cr3(c, c->cr3), check("a switch to the same tables");
+            for (int n = calm ? rnd(2) : rnd(3) ? rnd(12) : 0; n; n--)
+                calm ? change_above(tlb[rnd(4096)].va) : change();
             if (!rnd(3)) {
                 u64 va = some_va();
                 mmu_invlpg(c, va);
@@ -151,11 +212,15 @@ int main(int argc, char **argv) {
                     printf("check_mirror: INVLPG left %llx\n", va);
             }
             int s = wide && rnd(4) ? 1 : rnd(SPACES);
-            mmu_cr3(c, table(3, s) | (round & 1 ? s + 1 : 0));
+            mmu_cr3(c, calm ? c->cr3 : table(3, s) | (round & 1 ? s + 1 : 0));
             full += REGS(c->slot)->full;
             check("a switch");
         }
     }
+    long same = hashes(1000000);
+    if (same)
+        printf("check_mirror: %ld changes left the hash as it was\n", same);
+    bad += same;
     printf("check_mirror: %ld translations checked, %ld kept, %ld lists full, %ld wrong\n", checked, kept, full, bad);
     return bad != 0 || kept < 30000 || !full;
 }

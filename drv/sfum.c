@@ -33,6 +33,7 @@ static int differ(const void *a, const void *b, size_t n) { // n: a multiple of 
 }
 
 typedef struct View View;
+typedef struct Direct Direct;
 typedef struct {
     sf32 id, batch, ref;       // ref: its place in the allocation list of that batch
     SfDesc d;
@@ -43,9 +44,18 @@ typedef struct {
     sf32 mapflags;
     unsigned char *mem, *sent; // a dynamic one: what the program writes to, and what the Mac has
     PVOID *ww;                 // a big dynamic buffer: Windows tells which pages were written (write watch), room for all; it has no `sent`
+    Direct *dir;               // beside `ww`: memory that the Mac reads itself, see direct_map()
+    int score;                 // how often in a row most of it was written at once; negative: not to be tried for so many rounds
+    sf64 wrote;
+    sf32 maps;          // since it was last started over: how often it was mapped, bytes sent of it
     sf64 size;
 } Res;
 struct View { sf32 id; Res *r; };
+struct Direct {
+    int n, cur;                // cur: the one that the program writes to now, -1: it writes to Res.mem
+    sf32 rounds;
+    struct { Res box; sf32 last; struct Dead *grave; } m[8]; // box: only what use() needs, and mem; last: the number the Mac will write behind the contents
+};
 typedef struct { sf32 id; } Obj;
 typedef struct { sf32 id, kind, batch; Res *box; } Query;
 typedef struct {
@@ -56,6 +66,7 @@ typedef struct {
     const D3D11DDI_CORELAYER_DEVICECALLBACKS *um;
     int d3d11;
     int unity; // see by_unity
+    sf32 unread;               // bytes in memory that the Mac reads itself, in this batch
     HANDLE context, adapter;
     sf32 *buf, pos, max;       // in words
     D3DDDI_ALLOCATIONLIST *list;
@@ -228,7 +239,7 @@ static void submit(Dev *v) {
         v->list = a.pNewAllocationList, v->listmax = a.NewAllocationListSize;
         v->patch = a.pNewPatchLocationList;
     }
-    v->pos = v->nlist = 0, v->fresh = 1;
+    v->pos = v->nlist = 0, v->fresh = 1, v->unread = 0;
     v->batch++;
 }
 static void amortize(Dev *v) {
@@ -352,6 +363,167 @@ static void scan(Dev *v, Res *r, sf32 i, sf32 n, sf32 *pflags) { // send what di
     }
     *pflags = flags;
 }
+
+/* ---- big dynamic buffers that the Mac reads itself ----
+   Windows' write watch makes each page written fault once each time, and then the pages are copied into the batch. A program that
+   fills most of such a buffer in one go, again and again, gets other memory instead, which Windows maps into the aperture: the
+   batch only says that it is to be read (SFC_READ). There are several of them, since the Mac reads later than the program goes on.
+   Which bytes were written is not known there: when it starts over all are read, and when the program adds to it the Mac compares all
+   with what it has. So programs that write little for all that comparing stay with the watch. The score allows some small rounds
+   between: an engine may fill a buffer four times in each frame and then start over for a few last vertices. */
+#ifdef _WIN64
+enum { DIRECT_MOST = 256 << 20 }; // of a process
+#else
+enum { DIRECT_MOST = 64 << 20 };
+#endif
+static LONG direct_all;
+static int features;           // of the Mac app: SFX bits
+static sf32 direct_end(const Res *r) { return ((sf32)r->size + 4095) & ~4095u; } // the number's place, on a page of its own
+typedef struct Dead { struct Dead *next; void *p; sf32 size; } Dead; // one for each such memory, made with it
+static Dead *dead;             // of the process: what Windows, and perhaps the Mac, still used when it was to go
+static LONG dead_lock;
+static void bury(Dead *x) { // x or 0; also tries the earlier ones again. VirtualFree fails for as long as Windows holds the pages.
+    while (InterlockedExchange(&dead_lock, 1))
+        Sleep(0);
+    if (x)
+        x->next = dead, dead = x;
+    for (Dead **p = &dead; (x = *p);)
+        if (VirtualFree(x->p, 0, MEM_RELEASE)) {
+            *p = x->next;
+            InterlockedExchangeAdd(&direct_all, -(LONG)x->size);
+            put(x);
+        } else
+            p = &x->next;
+    InterlockedExchange(&dead_lock, 0);
+}
+static int direct_seen(Res *r, int i) { // the Mac is through with it
+    return (int)(*(volatile sf32 *)(r->dir->m[i].box.mem + direct_end(r)) - r->dir->m[i].last) >= 0;
+}
+// Another one. It is free once the Mac's first number is seen in it: that shows that both have the same memory.
+static void direct_new(Dev *v, Res *r) {
+    Direct *d = r->dir;
+    sf32 all = direct_end(r) + 4096;
+    if (!d) {
+        if (!(d = r->dir = get(sizeof *d)))
+            return;
+        d->cur = -1;
+    }
+    if (d->n == sizeof d->m / sizeof *d->m || (d->n && d->m[d->n - 1].last == 1 && !direct_seen(r, d->n - 1)))
+        return;
+    if (dead)
+        bury(0);
+    if (InterlockedExchangeAdd(&direct_all, (LONG)all) + (sf64)all > DIRECT_MOST) {
+        InterlockedExchangeAdd(&direct_all, -(LONG)all);
+        return;
+    }
+    void *p = VirtualAlloc(0, all, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Dead *grave = p ? get(sizeof *grave) : 0;
+    if (grave) {
+        SfAlloc a = {0};
+        D3DDDI_ALLOCATIONINFO i = {0};
+        D3DDDICB_ALLOCATE c = {0};
+        a.magic = SF_MAGIC, a.kind = SFK_LINEAR, a.flags = SFA_CPU | SFA_READ, a.d = r->d, a.d.width = all, a.size = all;
+        i.pSystemMem = p, i.pPrivateDriverData = &a, i.PrivateDriverDataSize = sizeof a;
+        c.NumAllocations = 1, c.pAllocationInfo = &i;
+        HRESULT e = v->cb.pfnAllocateCb(v->rt.handle, &c);
+        if (e >= 0) {
+            Res *b = &d->m[d->n].box;
+            b->alloc = i.hAllocation, b->mem = p, b->size = all, v->nalloc++;
+            grave->p = p, grave->size = all, d->m[d->n].grave = grave;
+            d->n++;
+            room(v, 7, 1);
+            sf32 ref = use(v, b, 1), *w = cmd(v, SFC_READ, 7);
+            w[0] = r->id, w[1] = ref, w[2] = 0, w[3] = SFU_NOOVERWRITE, w[4] = direct_end(r), w[5] = d->m[d->n - 1].last = 1;
+            return;
+        }
+        say(v, "sfum: direct memory %x, %d bytes\n", e, all);
+        put(grave);
+    }
+    if (p)
+        VirtualFree(p, 0, MEM_RELEASE);
+    InterlockedExchangeAdd(&direct_all, -(LONG)all);
+    r->score = -1000000; // Windows will not have it
+}
+static int direct_free(Dev *v, Res *r) { // one that the Mac is through with, or -1
+    Direct *d = r->dir;
+    for (int i = 0; d && i < d->n; i++)
+        if (direct_seen(r, i))
+            return i;
+    direct_new(v, r);
+    if (v->unread)
+        flush(v); // so that there are some next time
+    return -1;
+}
+static void direct_drop(Dev *v, Res *r) {
+    Direct *d = r->dir;
+    if (!d)
+        return;
+    for (int i = 0; i < d->n; i++)
+        if (d->m[i].box.batch == v->batch)
+            submit(v);
+    for (int i = 0; i < d->n; i++) {
+        D3DDDICB_DEALLOCATE a = {0};
+        a.NumAllocations = 1, a.HandleList = &d->m[i].box.alloc;
+        v->cb.pfnDeallocateCb(v->rt.handle, &a);
+        v->nalloc--;
+        bury(d->m[i].grave);
+    }
+    put(d);
+    r->dir = 0;
+}
+static void direct_leave(Res *r, int sent) { // the program goes on in Res.mem, with what it wrote so far; sent: the Mac has that
+    Direct *d = r->dir;
+    memcpy(r->mem, d->m[d->cur].box.mem, (size_t)r->size);
+    d->cur = -1;
+    if (sent)
+        ResetWriteWatch(r->mem, (SIZE_T)r->size);
+}
+static void direct_not(Res *r) { // something else writes to it: the Mac must not read all of it again over that
+    if (r->dir && r->dir->cur >= 0)
+        direct_leave(r, 1);
+    r->score = -1000000;
+}
+static unsigned char *direct_map(Dev *v, Res *r, sf32 how) { // where the program is to write
+    Direct *d = r->dir;
+    if (!(how & SFU_DISCARD)) {
+        r->maps++;
+        if (d && d->cur >= 0 && (!(how & SFU_NOOVERWRITE) || r->maps > 32))
+            direct_leave(r, 1), r->score = -64;
+    } else {
+        int was = d && d->cur >= 0;
+        if (r->score < 0)
+            r->score++;
+        else if (!was) {
+            if (r->wrote * 4 < r->size || r->wrote * 16 < r->maps * r->size)
+                r->score = r->score > 2 ? r->score - 2 : 0;
+            else if (r->score < 8)
+                r->score++;
+        }
+        r->maps = 1, r->wrote = 0;
+        if (d)
+            d->cur = -1;
+        // Now and then the watch again, to see that it still writes most of it.
+        if (r->score >= 4 && !(d && ++d->rounds % 64 == 0)) {
+            int i = direct_free(v, r);
+            if (i >= 0)
+                d = r->dir, d->cur = i;
+        }
+    }
+    return d && d->cur >= 0 ? d->m[d->cur].box.mem : r->mem;
+}
+static int direct_send(Dev *v, Res *r, sf32 flags) { // 0: it wrote to Res.mem
+    Direct *d = r->dir;
+    if (!d || d->cur < 0)
+        return 0;
+    Res *b = &d->m[d->cur].box;
+    room(v, 7, 1);
+    sf32 ref = use(v, b, 1), *p = cmd(v, SFC_READ, 7);
+    p[0] = r->id, p[1] = ref, p[2] = (sf32)r->size, p[3] = flags & SFU_DISCARD ? flags | SFU_FRESH : flags, p[4] = direct_end(r), p[5] = ++d->m[d->cur].last;
+    v->unread += flags & SFU_DISCARD ? (sf32)r->size : (sf32)r->size / 8;
+    if (v->unread >= 4 << 20) // the Mac should not wait for all of the frame
+        flush(v);
+    return 1;
+}
 static void free_mem(Res *r) {
     if (r->ww)
         VirtualFree(r->mem, 0, MEM_RELEASE), put(r->ww), r->ww = 0;
@@ -373,6 +545,7 @@ static void send_changes(Dev *v, Res *r, sf32 sub, sf32 flags) { // of a dynamic
                 while (++k < cnt && (UINT_PTR)r->ww[k] - (UINT_PTR)r->mem == b)
                     b += g;
                 send_buffer(v, r, (sf32)a, (b < n ? (sf32)b : n) - (sf32)a, r->mem + a, flags);
+                r->wrote += (b < n ? (sf32)b : n) - (sf32)a;
                 flags &= ~(SFU_DISCARD | SFU_FRESH);
             }
             return;
@@ -569,6 +742,7 @@ static void APIENTRY destroy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr)
         }
         v->nalloc--;
     }
+    direct_drop(v, r);
     free_mem(r);
     memset(r, 0, sizeof *r);
 }
@@ -612,6 +786,8 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr, UINT sub, D3
             r->mapflags = SFU_DISCARD;
         else if (how == D3D10_DDI_MAP_WRITE_NOOVERWRITE)
             r->mapflags = SFU_NOOVERWRITE;
+        if (r->ww && features & SFX_READ && r->size <= 32 << 20 && !(r->size & 3))
+            b = direct_map(v, r, r->mapflags);
     } else if (r->alloc && r->linear) {
         D3DDDICB_LOCKFLAGS f = {0};
         f.ReadOnly = how == D3D10_DDI_MAP_READ, f.WriteOnly = how == D3D10_DDI_MAP_WRITE;
@@ -631,8 +807,10 @@ static void APIENTRY map(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr, UINT sub, D3
 static void APIENTRY unmap(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr, UINT sub) {
     Dev *v = DEV(h);
     Res *r = R(hr);
-    if (r->dynamic)
-        send_changes(v, r, sub, r->mapflags);
+    if (r->dynamic) {
+        if (!direct_send(v, r, r->mapflags))
+            send_changes(v, r, sub, r->mapflags);
+    }
     else if (r->alloc)
         unlock(v, r);
 }
@@ -658,6 +836,7 @@ static void APIENTRY update_up(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hr, UINT s
         return;
     if (r->d.dim == 1) {
         sf32 x = b ? b->left : 0, n = b ? b->right - b->left : r->d.width;
+        direct_not(r);
         send_buffer(v, r, x, n, data, 0);
         return;
     }
@@ -672,6 +851,7 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hd, UINT
     if (b && (b->right <= b->left || b->bottom <= b->top || b->back <= b->front))
         return;
     room(v, 14, 2);
+    direct_not(R(hd));
     use(v, R(hd), 1), use(v, R(hs), 0);
     sf32 *p = cmd(v, SFC_COPY, 14);
     p[0] = ID(hd), p[1] = ds, p[2] = x, p[3] = y, p[4] = z, p[5] = ID(hs), p[6] = ss;
@@ -681,6 +861,7 @@ static void APIENTRY copy_region(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE hd, UINT
 static void APIENTRY copy_resource(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE d, D3D10DDI_HRESOURCE s) {
     Dev *v = DEV(h);
     room(v, 3, 2);
+    direct_not(R(d));
     use(v, R(d), 1), use(v, R(s), 0);
     sf32 *p = cmd(v, SFC_COPY_ALL, 3);
     p[0] = ID(d), p[1] = ID(s);
@@ -1045,6 +1226,7 @@ static void APIENTRY gen_mips(D3D10DDI_HDEVICE h, D3D10DDI_HSHADERRESOURCEVIEW o
     *cmd(v, SFC_MIPS, 2) = ID(o);
 }
 static void APIENTRY struct_count(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT at, D3D11DDI_HUNORDEREDACCESSVIEW o) {
+    direct_not(R(r));
     room(DEV(h), 4, 1);
     use(DEV(h), R(r), 1);
     sf32 *p = cmd(DEV(h), SFC_STRUCT_COUNT, 4);
@@ -1265,6 +1447,8 @@ static void APIENTRY destroy_device(D3D10DDI_HDEVICE h) {
     submit(v);
     D3DDDICB_DESTROYCONTEXT c = {.hContext = v->context};
     v->cb.pfnDestroyContextCb(v->rt.handle, &c);
+    if (dead)
+        bury(0);
     put(v->freeid);
 }
 static SIZE_T nothing(void) { return 16; }
@@ -1521,6 +1705,8 @@ static HRESULT APIENTRY create_device(D3D10DDI_HADAPTER h, D3D10DDIARG_CREATEDEV
     v->cb = *a->pKTCallbacks, v->dxgi = a->DXGIBaseDDI.pDXGIBaseCallbacks, v->rt = a->hRTDevice, v->core = a->hRTCoreLayer, v->um = a->p11UMCallbacks, v->adapter = h.pDrvPrivate;
     v->d3d11 = !is10(a->Interface) && !is10_0(a->Interface);
     v->batch = 1, v->fresh = 1;
+    if (dead)
+        bury(0); // of a device that is gone
     D3DDDICB_CREATECONTEXT c = {0};
     HRESULT e = v->cb.pfnCreateContextCb(v->rt.handle, &c);
     if (e < 0)
@@ -1644,6 +1830,12 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *
     a->pAdapterFuncs_2->pfnCloseAdapter = close_adapter;
     a->pAdapterFuncs_2->pfnGetSupportedVersions = versions;
     a->pAdapterFuncs_2->pfnGetCaps = get_caps;
+#ifndef SF_WIN7 // not tried there
+    ULONG says = 0;
+    D3DDDICB_QUERYADAPTERINFO q = {&says, sizeof says};
+    if (a->pAdapterCallbacks && a->pAdapterCallbacks->pfnQueryAdapterInfoCb && SUCCEEDED(a->pAdapterCallbacks->pfnQueryAdapterInfoCb(a->hRTAdapter.handle, &q)))
+        features = says >> 8;
+#endif
     early("sfum: OpenAdapter10_2 done %x", 0, 0);
     return S_OK;
 }

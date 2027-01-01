@@ -140,7 +140,7 @@ static NTSTATUS caps(IN_CONST_HANDLE h, IN_CONST_PDXGKARG_QUERYADAPTERINFO a) {
     case DXGKQAITYPE_UMDRIVERPRIVATE:
         if (a->OutputDataSize < 4)
             return STATUS_BUFFER_TOO_SMALL;
-        *(ULONG *)a->pOutputData = SF_VERSION;
+        *(ULONG *)a->pOutputData = SF_VERSION | rd(d, SFR_FEATURES) << 8;
         return STATUS_SUCCESS;
     case DXGKQAITYPE_DRIVERCAPS: {
         DXGK_DRIVERCAPS *c = a->pOutputData;
@@ -238,7 +238,7 @@ static NTSTATUS create_allocation(IN_CONST_HANDLE h, INOUT_PDXGKARG_CREATEALLOCA
     for (UINT i = 0; i < a->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO *f = &a->pAllocationInfo[i];
         SfAlloc *s = f->pPrivateDriverData;
-        if (f->PrivateDriverDataSize < sizeof *s || s->magic != SF_MAGIC)
+        if (f->PrivateDriverDataSize < sizeof *s || s->magic != SF_MAGIC || s->size > (SIZE_T)-1 - 4095)
             goto bad;
         KAlloc *k = ExAllocatePoolWithTag(NonPagedPoolNx, sizeof *k, 'lAfS');
         if (!k)
@@ -258,6 +258,7 @@ static NTSTATUS create_allocation(IN_CONST_HANDLE h, INOUT_PDXGKARG_CREATEALLOCA
         f->Flags.Value = 0;
         if (s->kind == SFK_LINEAR) {
             f->Flags.CpuVisible = 1, f->Flags.Cached = 1;
+            f->Flags.ExistingSysMem = (s->flags & SFA_READ) != 0; // the program's own memory: without this Windows takes other pages
             f->PreferredSegment.SegmentId0 = APERTURE;
             f->SupportedReadSegmentSet = f->SupportedWriteSegmentSet = 1 << (APERTURE - 1);
         } else if (s->flags & SFA_PRIMARY) {

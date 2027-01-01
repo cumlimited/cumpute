@@ -3,6 +3,9 @@ title Superfast graphics driver
 net session >nul 2>&1 || (powershell -noprofile -command "Start-Process '%~f0' -Verb RunAs" & exit /b)
 choice /m " Remove the Superfast graphics driver and turn test-signing mode off"
 if errorlevel 2 exit /b
+rem "Hide Test Mode Text", when this user has it
+if exist "%LOCALAPPDATA%\Superfast\sfmark.exe" "%LOCALAPPDATA%\Superfast\sfmark.exe" /off
+del /f /q "%LOCALAPPDATA%\Superfast\sfmark*.*" >nul 2>&1
 taskkill /f /im sftools.exe >nul 2>&1
 schtasks /delete /tn "SuperfastTools" /f >nul 2>&1
 del /f /q "%ProgramFiles%\Superfast\sftools.exe" >nul 2>&1

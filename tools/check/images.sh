@@ -30,9 +30,9 @@ b=$SF/bin; mkdir -p "$b"
 put() { [ -f "$1" ] || { echo "$1 is missing: make it first" >&2; exit 1; }; cmp -s "$1" "$2" || { cp "$1" "$2.$$" && mv -f "$2.$$" "$2"; }; }
 put "$R/build/edk2-x86_64-code-cumpute.fd" "$b/edk2-x86_64-code.fd"
 put "$R/build/superfast" "$b/superfast"
-(cd "$R" && [ -x "$b/install" ] && [ -z "$(find app/ClassicLook.swift app/Models.swift app/OldName.swift app/ShaCrypt.swift app/HaikuDisk.swift app/WindowsDisc.swift app/Live.swift app/Store.swift app/Backup.swift tools/check/images/main.swift -newer "$b/install")" ]) || {
+(cd "$R" && [ -x "$b/install" ] && [ -z "$(find app/ClassicLook.swift app/OldName.swift app/Models.swift app/ShaCrypt.swift app/HaikuDisk.swift app/WindowsDisc.swift app/Live.swift app/Store.swift app/Backup.swift tools/check/images/main.swift -newer "$b/install")" ]) || {
     (cd "$R" && swiftc -O -module-cache-path build/ModuleCache -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \
-        app/ClassicLook.swift app/Models.swift app/OldName.swift app/ShaCrypt.swift app/HaikuDisk.swift app/WindowsDisc.swift app/Live.swift app/Store.swift app/Backup.swift tools/check/images/main.swift \
+        app/ClassicLook.swift app/OldName.swift app/Models.swift app/ShaCrypt.swift app/HaikuDisk.swift app/WindowsDisc.swift app/Live.swift app/Store.swift app/Backup.swift tools/check/images/main.swift \
         -framework ServiceManagement -framework IOKit -o "$b/install.$$") && mv -f "$b/install.$$" "$b/install"
 }
 [ -f "$SF/bench.iso" ] || hdiutil makehybrid -quiet -iso -joliet -default-volume-name BENCH -o "$SF/bench.iso" "$R/tools/perf/apps-cd" # the CD the checks put in

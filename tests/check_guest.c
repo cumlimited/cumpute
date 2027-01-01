@@ -710,8 +710,29 @@ int main(void) {
         guest_pos_off(0);
         check("pos-off-clears-ok", !guest_pos_ok() && guest_tools_connected());
         guest_rx(pf, pn);
+        check("pos-back-at-once", guest_pos_ok());
+        guest_pos_off(60); // it did not land: the next offers wait
+        guest_rx(pf, pn);
+        check("pos-held-after-misses", !guest_pos_ok() && guest_tools_connected());
+        __atomic_fetch_add(&guest_test_time_offset_ms, 5001, __ATOMIC_RELEASE);
+        guest_rx(pf, pn);
+        check("pos-back-after-hold", guest_pos_ok());
+        u8 af[16];
+        int an = frame(af, GUEST_TYPE_POS, "0", 1);
+        guest_rx(af, an); // Windows' permission question is on the screen
+        check("pos-away", !guest_pos_ok() && guest_tools_connected());
+        guest_rx(pf, pn);
+        check("pos-back-from-away", guest_pos_ok());
+        guest_pos_off(60);
+        guest_rx(af, an);
+        guest_rx(pf, pn);
+        check("pos-away-ends-hold", guest_pos_ok());
+        guest_pos_off(60);
         guest_reset();
         check("pos-reset-clears-ok", !guest_pos_ok() && !guest_tools_connected());
+        guest_rx(pf, pn);
+        check("pos-reset-ends-hold", guest_pos_ok());
+        guest_reset();
         reset();
     }
     guest_set_tx(capture);

@@ -6,6 +6,9 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 app="${CHECK_APP_CLI:-$root/build/Essplode.app/Contents/MacOS/Essplode}"
 [ -x "$app" ] || { echo "check_app: run make app first" >&2; exit 1; }
 tmp=$(mktemp -d "${TMPDIR%/}/check_app.XXXXXX")
+# The standalone Swift store test has no app bundle. Use the same firmware as the app when present.
+fw="$(dirname "$app")/../Resources/edk2-x86_64-code.fd"
+[ ! -f "$fw" ] || cp "$fw" "$tmp/edk2-x86_64-code.fd"
 trap 'rm -rf "$tmp"' 0 1 2 15
 # Exercise the same argument parser and commands without linking the GUI entry point.
 if [ "${CHECK_CLI_ONLY:-0}" = 1 ]; then
@@ -200,6 +203,50 @@ try extraHandle.write(contentsOf: Data(repeating: 1, count: 1048576))
 try extraHandle.close()
 let written = store.diskUsage(extra)
 precondition(written?.capacity == 1048576 && (written?.used ?? 0) >= 1048576, "written blocks must count as used")
+// Extra vCPUs remain opt-in for existing machines, and the engine's ceiling is unchanged.
+let defaultCoreSetting = try JSONDecoder().decode(MachineSettings.self, from: Data("{\"cores\":99}".utf8))
+let optedInCoreSetting = try JSONDecoder().decode(MachineSettings.self, from: Data("{\"cores\":99,\"allowAdditionalCores\":true}".utf8))
+let expectedExtraCores = min(8, max(Host.performanceCores, Host.physicalCores))
+precondition(Host.coreLimit(allowAdditionalCores: false, performance: 4, physical: 10) == 4)
+precondition(Host.coreLimit(allowAdditionalCores: true, performance: 4, physical: 10) == 8)
+precondition(Host.coreLimit(allowAdditionalCores: true, performance: 4, physical: 6) == 6)
+precondition(Host.coreLimit(allowAdditionalCores: false, performance: 12, physical: 20) == 8)
+precondition(Host.coreLimit(allowAdditionalCores: true, performance: 0, physical: 0) == 1)
+precondition(Host.coreLimit(allowAdditionalCores: true, performance: 4, physical: 2) == 4)
+precondition(!MachineSettings().allowAdditionalCores && !defaultCoreSetting.allowAdditionalCores)
+precondition(optedInCoreSetting.allowAdditionalCores)
+precondition(defaultCoreSetting.normalized().cores == Host.performanceCores, "old settings must retain the recommended core cap")
+precondition(optedInCoreSetting.normalized().cores == expectedExtraCores, "explicit opt-in must allow additional physical cores up to eight")
+let decodedExtraCoreSetting = try JSONDecoder().decode(MachineSettings.self, from: JSONEncoder().encode(optedInCoreSetting.normalized()))
+precondition(decodedExtraCoreSetting.normalized().cores == expectedExtraCores, "opt-in must survive a JSON round-trip")
+precondition(decodedExtraCoreSetting.allowAdditionalCores, "explicit opt-in must persist")
+do {
+    var extra = optedInCoreSetting.normalized()
+    let coreFolder = folder.deletingLastPathComponent().appendingPathComponent("core-opt-in-check", isDirectory: true)
+    try FileManager.default.createDirectory(at: coreFolder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: coreFolder) }
+    try Data(repeating: 0, count: 8192).write(to: coreFolder.appendingPathComponent("disk.img"))
+    try Data(repeating: 0, count: 8192).write(to: coreFolder.appendingPathComponent("vars.fd"))
+    try store.saveSettings(extra, folder: coreFolder)
+    let plan = try store.launchPlan(settings: extra, folder: coreFolder, headless: true)
+    let coreIdx = plan.args.firstIndex(of: "-p")!
+    precondition(plan.args[coreIdx + 1] == String(expectedExtraCores), "launch plan must pass selected additional vCPUs")
+    let snapshot = try store.takeSnapshot(folder: coreFolder, name: "Opt-in")
+    extra.allowAdditionalCores = false
+    try store.saveSettings(extra, folder: coreFolder)
+    precondition(store.loadSettings(folder: coreFolder).cores == Host.performanceCores, "unchecking must clamp the count")
+    try store.restoreSnapshot(folder: coreFolder, snapshot: snapshot)
+    let restored = store.loadSettings(folder: coreFolder)
+    precondition(restored.allowAdditionalCores && restored.cores == expectedExtraCores, "snapshot must restore the opt-in and vCPU count together")
+    // A pre-feature snapshot has no opt-in field and must keep the original recommendation.
+    let legacy = try store.takeSnapshot(folder: coreFolder, name: "Legacy")
+    let metadataURL = legacy.folder.appendingPathComponent("snapshot.json")
+    var metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: metadataURL)) as! [String: Any]
+    metadata.removeValue(forKey: "allowAdditionalCores")
+    try JSONSerialization.data(withJSONObject: metadata).write(to: metadataURL)
+    try store.restoreSnapshot(folder: coreFolder, snapshot: legacy)
+    precondition(!store.loadSettings(folder: coreFolder).allowAdditionalCores && store.loadSettings(folder: coreFolder).cores == Host.performanceCores, "legacy snapshot must default to the recommended core cap")
+}
 // Microphone: default off, old JSON without the key, round-trip, and --mic placement.
 precondition(MachineSettings().microphone == false, "microphone must default off")
 let oldNoMic = try JSONDecoder().decode(MachineSettings.self, from: Data("{\"sound\":true}".utf8))
@@ -228,6 +275,7 @@ s.suspended = true
 try Data("SFSNAP1\n".utf8).write(to: store.suspendURL(folder: folder))
 try store.saveSettings(s, folder: folder)
 var draft = s
+draft.allowAdditionalCores = !s.allowAdditionalCores
 draft.microphone = true
 draft.cd = "replacement.iso"
 draft.cd2 = "other.iso"

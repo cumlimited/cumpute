@@ -1309,7 +1309,38 @@ static volatile int disp_change_due, disp_follows; // disp_follows: our driver i
 static int tick_started;
 static u32 hz_get(void) { return __atomic_load_n(&disp_hz, __ATOMIC_ACQUIRE); }
 static u64 vblank_ns(void) { u32 hz = hz_get(); return 1000000000ull / (hz ? hz : 60); }
-static u64 vblank_after(u64 now) { u64 t = vblank_ns(); return now - now % t + t; }
+/* The guest's refresh keeps its own rate but follows the Mac's display: q35_display_tick() moves vblank_off, where in a period it comes.
+ * Without that their distance was luck: when the guest's frames came just around the moment the window looks for one, up to a
+ * fifth of them were replaced before anybody saw them. While the window gets no ticks (hidden, or none) the refresh runs on alone. */
+static u64 vblank_off;
+static u64 vblank_after(u64 now) { u64 t = vblank_ns(); return now - (now + t - __atomic_load_n(&vblank_off, __ATOMIC_RELAXED) % t) % t + t; }
+static u64 vblank_next(u64 now, u64 last) { // never two close together, when vblank_off has just moved on
+    u64 t = vblank_ns(), due = vblank_after(now);
+    return last && due < last + t / 2 ? due + t : due;
+}
+/* How long before the window takes a picture. Windows 11 flips 1.3 to 5 ms after its refresh. Measured with numbered frames at 60 and 120 Hz:
+ * 3.3 ms lost 5% of them at 120 Hz, none at all up to 19%; 5.5 ms and more about 1%, and each further ms is a ms of delay. */
+static u64 vblank_lead(u64 less) { return less < 8000000 ? less * 3 / 4 : 6000000; }
+void q35_display_tick(u64 at, u64 period) { // the main thread, when the window takes a picture: the display's last refresh, and its period
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SF_VBLANK_LOCK");
+        on = !e || strcmp(e, "0");
+    }
+    u64 t = vblank_ns(), less = t < period ? t : period, more = t < period ? period : t;
+    if (!on || less < 1000000)
+        return;
+    u64 n = (more + less / 2) / less, even = n * less; // a 50 Hz display cannot lead a 60 Hz guest
+    if (n > 8 || (even > more ? even - more : more - even) > less / 100)
+        return;
+    u64 off = __atomic_load_n(&vblank_off, __ATOMIC_RELAXED) % t;
+    s64 err = (s64)(((at + t - off) % t + less - vblank_lead(less)) % less), most = (s64)(t / 50);
+    if (err > (s64)less / 2)
+        err -= (s64)less;
+    err /= 8; // gently: Windows measures its refresh
+    err = err > most ? most : err < -most ? -most : err;
+    __atomic_store_n(&vblank_off, (u64)((s64)(off + t) + err) % t, __ATOMIC_RELAXED);
+}
 u32 q35_hz(void) { return hz_get(); }
 static void pos_on_resize(void);
 /* Windows keeps three pictures of the screen in the memory our driver gives it, and shows black when they do not fit. Drivers
@@ -1356,14 +1387,16 @@ int q35_follows(void) { // Windows XP (legacy): the guest tools set the size, wh
 static void *tick_thread(void *a) {
     (void)a;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    u64 last = 0;
     for (;;) {
         pthread_mutex_lock(&tick_mu);
         while (!disp.vsync)
             pthread_cond_wait(&tick_cv, &tick_mu);
         pthread_mutex_unlock(&tick_mu);
         u64 now = host_ns();
-        usleep((vblank_after(now) - now) / 1000 + 1);
+        usleep((vblank_next(now, last) - now) / 1000 + 1);
         pthread_mutex_lock(&tick_mu);
+        last = disp.vsync ? host_ns() : 0;
         if (disp.vsync)
             render_vsync(), tick_due = 1, pc_kick();
         pthread_mutex_unlock(&tick_mu);
@@ -1507,7 +1540,7 @@ static void vga_reg(u32 off, int n, int wr, u64 *v) {
         else if (wr)
             q35_screen(&s), render_screen((u8 *)s.p, s.w, s.h, s.pitch), render_reg(off, *v);
         else
-            *v = off == SFR_VERSION ? SF_VERSION : 0;
+            *v = off == SFR_VERSION ? SF_VERSION : off == SFR_FEATURES ? SFX_READ : 0;
         return;
     }
     if (off >= 0x600 && off < 0x640 && n == 4 && !(off & 3)) {
@@ -2004,6 +2037,8 @@ static void steer_locked(int is_tick) { // each frame (or on a fresh q35_point u
 #ifdef Q35_TEST
 u64 q35_test_vblank_ns(void) { return vblank_ns(); }
 u64 q35_test_vblank_after(u64 now) { return vblank_after(now); }
+u64 q35_test_vblank_next(u64 now, u64 last) { return vblank_next(now, last); }
+void q35_test_vblank_free(void) { vblank_off = 0; }
 void q35_test_frame(void) { tick_due = 1; q35_poll(); } // one refresh tick synchronously: steer, then flush one mouse packet
 #endif
 void q35_mouse(int dx, int dy, int wheel, int buttons) { // dy up

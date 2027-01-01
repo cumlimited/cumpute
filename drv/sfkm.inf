@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%SF%
-DriverVer=12/31/2026,2.0.0.12
+DriverVer=12/31/2026,2.0.0.13
 CatalogFile=sfkm.cat
 PnpLockdown=1
 

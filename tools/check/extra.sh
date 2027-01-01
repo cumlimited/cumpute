@@ -20,7 +20,7 @@ cleanup() { trap - EXIT; [ -z "$vp" ] || tree $vp; tidy; [ -n "$KEEP" ] || rm -f
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM HUP
 pkill -9 -f -- "-d win/$N\.img( |\$)"
 tidy; rm -f build/$N.raw build/$N.exit build/$N.late[1-3].txt $L; mkdir -p build "$H" "$X/cd" "$X/out" "$X/Folder B"
-cp "$D/extra-guest.sh" "$H/"; cp -R "$D/../linux" "$H/linux"; cp "$D/extra-guest.sh" "$D/extra-haiku.cpp" "$D/extra.ps1" "$X/cd/"
+cp "$D/extra-guest.sh" "$D/ubuntu-welcome.sh" "$H/"; cp -R "$D/../linux" "$H/linux"; cp "$D/extra-guest.sh" "$D/extra-haiku.cpp" "$D/extra.ps1" "$X/cd/"
 hdiutil makehybrid -iso -joliet -default-volume-name SFEXTRA -o "$X/cd.iso" "$X/cd" > /dev/null 2>&1 || exit 1
 printf 'from the Mac' > "$X/Mac file é.txt"; printf 'inner mac' > "$X/Folder B/inner.txt"
 python3 - "$X/mac.png" <<'PY'
@@ -78,7 +78,7 @@ macgets() { v=FAIL; for t in $(seq 1 "${2:-15}"); do m=$(mac); printf '%s\n' "$m
 i=0; while [ $i -lt 150 ] && ! grep -aq "guest tools: connected" $L 2>/dev/null && [ ! -s build/$N.exit ]; do sleep 1; i=$((i+1)); done
 [ ! -s build/$N.exit ] && [ -p "$C" ] || { echo "the machine is not running (see $SF/$L)"; echo "SOMETHING FAILED"; exit 1; }
 if [ -n "$win" ] && ! grep -aq "guest tools: connected" $L; then echo "note: the guest tools did not start by themselves"; fi
-sleep 25
+if [ $os = ubuntu ]; then . "$D/ubuntu-up.sh"; ubuntu_up "$X/up.ppm"; else sleep 25; fi
 if [ -n "$win" ]; then # the tools of this tree, not those in the image
   T=${TOOLS_ISO:-$D/../../build/driver.iso}
   c "key +15b 13 -15b" 5; c "type cmd.exe" 1; c "key 1c" 6
@@ -100,10 +100,12 @@ else
       haiku) c "key +38 +15b 14 -15b -38" 5; c "type mountvolume SFEXTRA" 1; c "key 1c" 4;;
       fedora) [ $try = 1 ] || c "key 15b" 3; c "type terminal" 4; c "key 1c" 7;;
     esac
-    step net 25; [ -n "$ans" ] && break; c "key 01" 2
+    step net 45; [ -n "$ans" ] && break; c "key 01" 2
   done
   if [ $os != haiku ]; then # the tools of this tree, not those in the image; needs sudo without a password
-    step tools 120; says installed || echo "note: testing the guest tools that are in the image"; sleep 8
+    for try in 1 2; do step tools 120; says installed && break; done
+    says installed || { echo "the guest tools of this tree could not be installed: FAIL"; echo "SOMETHING FAILED"; exit 1; } # the old ones in the image prove nothing
+    sleep 8
   fi
 fi
 for try in 1 2 3; do step net; says 200 && break; sleep 5; done # the share may still be coming back after the tools were installed

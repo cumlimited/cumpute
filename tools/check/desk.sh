@@ -19,7 +19,7 @@ pkill -9 -f -- "-d win/$N\.img( |\$)"
 tidy; rm -f build/$N.raw build/$N.exit build/$N.txt build/$N.ppm
 mkdir -p build "$H" build/$N.cd
 head -c 20000000 /dev/urandom > "$H/frommac.bin"
-cp "$D/desk-guest.sh" "$H/dk.sh"; cp "$D/desk-guest.sh" build/$N.cd/dk.sh
+cp "$D/desk-guest.sh" "$H/dk.sh"; cp "$D/ubuntu-welcome.sh" "$H/"; cp "$D/desk-guest.sh" build/$N.cd/dk.sh
 hdiutil makehybrid -iso -joliet -default-volume-name SFDESK -o build/$N.cd.iso build/$N.cd > /dev/null 2>&1 || exit 1
 cat > build/$N.pb.js <<'JS'
 ObjC.import('AppKit');
@@ -46,7 +46,7 @@ until_got() { i=0; while [ $i -lt "$2" ]; do rep | grep -aq "$1" && return 0; [ 
 i=0; while [ $i -lt 120 ] && ! grep -aq "guest tools: connected" $L 2>/dev/null && [ ! -s build/$N.exit ]; do sleep 1; i=$((i+1)); done
 grep -aq "guest tools: connected" $L 2>/dev/null && r "boot, and the guest tools connect ($i s)" PASS || r "boot, and the guest tools connect" FAIL
 [ ! -s build/$N.exit ] && [ -p "$C" ] || { echo "the machine is not running (see $SF/$L)"; echo "SOMETHING FAILED"; exit 1; }
-sleep 10
+if [ $os = ubuntu ]; then . "$D/ubuntu-up.sh"; ubuntu_up "$PWD/build/$N.up.ppm"; else sleep 10; fi
 # A terminal, and the first command in it. Fedora signs in with its overview open, where Super would close it: the first try
 # types at once, the next ones press Super first.
 k=FAIL

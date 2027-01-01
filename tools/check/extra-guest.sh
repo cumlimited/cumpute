@@ -25,6 +25,7 @@ if [ "$(uname)" = Haiku ]; then
     dragwin) files; say "at 500 350"; $t dragwin "$w/Report 2026.txt";;
   esac
 else
+  [ "$step" = net ] && . "$dir/ubuntu-welcome.sh"
   x="xclip -selection clipboard"
   case $step in
     tools) cp -R "$dir/linux" $w/linux && sudo -n sh $w/linux/install.sh "$(id -un)" > $w/log 2>&1 && say installed;;

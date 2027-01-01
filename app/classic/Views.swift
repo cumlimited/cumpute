@@ -106,7 +106,11 @@ enum CumputeAccent {
         }
     }
     /// The pearl C alone, for the sidebar.
-    static let mark = Bundle.main.url(forResource: "classic", withExtension: "png").flatMap(NSImage.init(contentsOf:)) ?? icon
+    static let mark: NSImage = { // app/build.sh puts the picture into the program
+        var size: UInt = 0
+        guard let p = getsectiondata(#dsohandle.assumingMemoryBound(to: mach_header_64.self), "__DATA", "__mark", &size) else { return icon }
+        return NSImage(data: Data(bytes: p, count: Int(size))) ?? icon
+    }()
     /// The same at the size of the sidebar, scaled down once with care: left to the window it comes out rough.
     static let smallMark: NSImage = {
         let size = NSSize(width: 62, height: 50), out = NSImage(size: size), k = min(size.width / mark.size.width, size.height / mark.size.height)

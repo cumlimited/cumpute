@@ -1,0 +1,29 @@
+// What Windows shows in the file's properties and in Task Manager, the DLL for Explorer, and that no administrator is needed.
+#pragma code_page(65001)
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Cumlimited LLC"
+      VALUE "FileDescription", "Hide Test Mode Text (Essplode Guest Tools)"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "InternalName", "sfmark"
+      VALUE "LegalCopyright", "© 2026 Cumlimited LLC"
+      VALUE "OriginalFilename", "sfmark.exe"
+      VALUE "ProductName", "Essplode Guest Tools"
+      VALUE "ProductVersion", "1.0.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
+1 24 "../guest/sftools.manifest"
+MARK 10 "../../drv/out/sfmark.dll"

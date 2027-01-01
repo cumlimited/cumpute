@@ -174,7 +174,10 @@ install or update them on any machine:
      downloading a small package from Haiku.
 
 On Windows, setup turns on test-signing mode because the graphics driver is
-signed with a test certificate; Windows may show a small "Test Mode" watermark.
+signed with a test certificate, and Windows shows a small "Test Mode" text in
+the corner of the desktop. To hide that text in Windows 10 or 11, open the tools
+disc in File Explorer, double-click **Hide Test Mode Text** and choose **Yes**.
+Windows stays in test mode. To bring the text back, open the same program again.
 Setup also raises the graphics hang timeout to 60 seconds so shader compilation
 does not reset the driver. On Windows 7, 10 and 11 it also adds OpenGL 3.3, which
 counts from the restart. To remove the Windows driver, run `remove.cmd` from
@@ -349,6 +352,13 @@ other settings apply when the machine is off.
 - **Cores** (1 up to your Mac's performance cores, at most 8) — default 4 (6
   for new Windows 10 and 11 machines on Macs with at least 8 performance
   cores).
+  **Allow more cores (experimental)** is off by default. It allows up to the
+  number of physical host cores, capped at 8 vCPUs. The recommendation remains
+  the performance-core count; the emulator's 8-bit ASID mapping limits it to
+  eight vCPUs. Additional cores can improve parallel workloads, but may increase
+  power use, heat and contention. Unchecking the option returns the selection
+  to the recommended range. The setting is per machine and can only be changed
+  when it is stopped (not suspended).
 - **Memory** (2 GB up to three quarters of your Mac's RAM, at most 32 GB) —
   default 8 GB (4 GB for Windows XP x64).
 - **Use less memory** — off by default. Keeps less translated code in memory
@@ -527,7 +537,8 @@ last resort. Unsaved work in the guest is lost.
 - **Windows 11 requirements are bypassed, not faked.** Essplode does not emulate
   a TPM or Secure Boot.
 - **Test signing.** On Windows, the graphics driver is test-signed, so Windows
-  may show a "Test Mode" watermark.
+  shows a "Test Mode" text on the desktop. In Windows 10 and 11, **Hide Test Mode
+  Text** on the tools disc hides it.
 - **Shared folders are live.** The guest has full read and write access to any
   folder you share while the machine runs.
 - **No bridged networking.** Port forwarding works for `127.0.0.1`

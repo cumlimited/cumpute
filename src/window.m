@@ -1374,8 +1374,13 @@ static void sync_vgpu_cursor(void) {
     int now = !captured && shown() && !guest_drawn;
     if (now != was)
         was = now, [self.window invalidateCursorRectsForView:self];
-    if (guest_drawn != was_guest)
+    if (guest_drawn != was_guest) {
         was_guest = guest_drawn, [self.window invalidateCursorRectsForView:self];
+        // The Mac's pointer changes at its next move otherwise, and until then there are two: its own and Windows'.
+        if (!captured && (guest_drawn || now) && self.window.isKeyWindow &&
+            NSPointInRect([self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil], self.bounds))
+            [(guest_drawn && cur_visible && guest_cursor ? guest_cursor : transparent_cursor()) set];
+    }
     static u32 serial;
     Pointer p;
     int on = !guest_drawn && q35_pointer(&p);
@@ -1427,6 +1432,8 @@ static void sync_vgpu_cursor(void) {
     u64 period = 1000000000ull / hz;
     if (!boost && frame_drawn && now - frame_last < period * 3 / 4)
         return;
+    if (dl && dl.targetTimestamp > dl.timestamp)
+        q35_display_tick((u64)(dl.timestamp * 1e9), (u64)((dl.targetTimestamp - dl.timestamp) * 1e9));
     if (moving || pthread_mutex_trylock(&display_mu)) return;
     frame_last = now, frame_drawn = 1;
     [self refreshDisplay];

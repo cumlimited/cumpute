@@ -191,12 +191,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     }
                 }
             }
-            // The pane as it breaks, in small steps.
+            // The pane as it breaks and comes together again, in small steps.
             let hit = LeakEngine()
             hit.manual = true
             renderWindow(ContentView(manager: manager, engine: hit), NSSize(width: 1100, height: 680), "break" + suffix, dark: dark) { write in
                 hit.pretend(running: false); hit.settle(); hit.pretend(running: true)
-                for i in 1...100 { for _ in 0..<2 { hit.step(1.0 / 60) }; write("break\(suffix)-\(i)") }
+                for i in 1...140 { hit.step(1.0 / 60); write("break\(suffix)-\(i)") }
+                hit.pretend(running: false)
+                for i in 141...280 { hit.step(1.0 / 60); write("break\(suffix)-\(i)") }
+            }
+            // A system is installed: the pane breaks and another one rises, and slides away at the end.
+            let install = LeakEngine()
+            install.manual = true
+            renderWindow(ContentView(manager: manager, engine: install), NSSize(width: 1100, height: 680), "install" + suffix, dark: dark) { write in
+                install.pretend(running: false); install.settle()
+                for (i, level) in [0.05, 0.4, 0.9, nil].enumerated() {
+                    install.pretend(running: true, level: level)
+                    for part in 1...3 { for _ in 0..<(part == 1 ? 12 : 40) { install.step(1.0 / 60) }; write("install\(suffix)-\(i)\(part)") }
+                }
             }
             // The panels, open, and one on its way.
             func panel(_ p: LeakPanel, _ name: String, os: String? = nil, pane: SettingsPane = .general, small: Bool = false, steps: Bool = false) {

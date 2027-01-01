@@ -25,7 +25,22 @@ def alias(volume, path):
     err = cs.FSNewAliasFromPath(volume.encode(), path.encode(), 0, ctypes.byref(handle), ctypes.byref(folder))
     if err:
         sys.exit(f"dmg-window.py: no alias for {path} (error {err})")
-    return ctypes.string_at(handle[0], cs.GetHandleSize(handle))
+    return without_image_path(ctypes.string_at(handle[0], cs.GetHandleSize(handle)))
+
+
+def without_image_path(data):
+    """The alias without its tag 20, where macOS records the disk image's own path, and so the home folder of whoever built it."""
+    start = {2: 150, 3: 58}.get(struct.unpack_from(">H", data, 6)[0])  # the fixed part's size by version; tagged fields follow
+    if start is None:
+        sys.exit("dmg-window.py: unknown alias version")
+    kept, at = data[:start], start
+    while (tag := struct.unpack_from(">h", data, at)[0]) != -1:
+        end = at + 4 + (struct.unpack_from(">H", data, at + 2)[0] + 1 & ~1)
+        if tag != 20:
+            kept += data[at:end]
+        at = end
+    kept += data[at:]
+    return kept[:4] + struct.pack(">H", len(kept)) + kept[6:]
 
 
 def record(name, key, kind, data):

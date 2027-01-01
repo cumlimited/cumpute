@@ -1,0 +1,5 @@
+- A new look when you start a machine: a pane of real glass breaks, and it comes back together when the machine stops.
+- Motion is smoother: the machine's screen now keeps time with your Mac's display, and some 3D games run faster.
+- The mouse works right away when Windows asks for permission (Yes or No).
+- The "Test Mode" text in the corner of Windows 10 and 11 can be hidden, with "Hide Test Mode Text" on the guest tools disc.
+- In a Windows you already have, choose Install Guest Tools once more to get the new 3D driver and the mouse fix.

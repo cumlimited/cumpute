@@ -13,6 +13,7 @@ sums() { # 20 MB each way
 if [ "$what" = share ]; then sums; exit; fi
 if [ "$what" = main ]; then
   say "dk-go"
+  [ -z "$share" ] || . "$share/ubuntu-welcome.sh"
   say "dk-os $(uname -srm)"
   say "dk-net $(python3 -c '
 import signal, urllib.request as u

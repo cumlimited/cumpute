@@ -9,7 +9,7 @@ software, so it runs the ordinary PC versions of these systems and their program
 [User guide](docs/USER-GUIDE.md) ·
 [What runs](docs/COMPAT.md) · [Changelog](CHANGELOG.md)
 
-<p align="center"><img src="https://essplode.app/img/app-main.webp" width="820" alt="The Essplode window: a list of machines, and Windows 11 behind a pane of ribbed glass"></p>
+<p align="center"><img src="https://essplode.app/img/app-main.webp?v=ab31ae82" width="820" alt="The Essplode window: a list of machines, and Windows 11 appearing behind a pane of frosted glass that is breaking"></p>
 
 ## What it does
 
@@ -25,7 +25,7 @@ software, so it runs the ordinary PC versions of these systems and their program
 
 A minute of Windows 11, Windows Vista and Haiku running in Essplode:
 
-https://github.com/user-attachments/assets/35f0874a-a60e-46cd-8766-5f780bc30b85
+https://github.com/user-attachments/assets/7b1cce08-ba03-408a-9c0e-d2d2737a18be
 
 ## What you need
 

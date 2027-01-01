@@ -5,13 +5,29 @@ import CoreGraphics
 import IOKit.ps
 
 enum Host {
+    // MAXCPU in src/cpu.h; the 8-bit ASID path uses 32 slots per vCPU (src/space.h).
+    static let emulatorCoreLimit = 8
+    static var physicalCores: Int {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("hw.physicalcpu", &value, &size, nil, 0) == 0, value > 0 { return Int(value) }
+        return max(1, ProcessInfo.processInfo.activeProcessorCount)
+    }
     static var performanceCores: Int {
         var value: Int32 = 0
         var size = MemoryLayout<Int32>.size
-        // superfast runs at most 8 virtual CPUs (MAXCPU in src/cpu.h)
-        if sysctlbyname("hw.perflevel0.physicalcpu", &value, &size, nil, 0) == 0, value > 0 { return min(8, Int(value)) }
-        if sysctlbyname("hw.physicalcpu", &value, &size, nil, 0) == 0, value > 0 { return min(8, Int(value)) }
-        return min(8, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        if sysctlbyname("hw.perflevel0.physicalcpu", &value, &size, nil, 0) == 0, value > 0 { return min(emulatorCoreLimit, Int(value)) }
+        return min(emulatorCoreLimit, physicalCores)
+    }
+    static func coreLimit(allowAdditionalCores: Bool, performance: Int = performanceCores, physical: Int = physicalCores) -> Int {
+        let recommended = min(emulatorCoreLimit, max(1, performance))
+        return allowAdditionalCores ? min(emulatorCoreLimit, max(recommended, physical)) : recommended
+    }
+    static var coreLimitHelp: String {
+        "The recommended maximum is \(performanceCores), based on your Mac’s performance cores. " +
+        "Opting in allows additional physical cores up to \(coreLimit(allowAdditionalCores: true)) virtual CPUs. " +
+        "The emulator is limited to 8 vCPUs by its 8-bit ASID mapping (32 slots per vCPU). " +
+        "More cores may improve parallel workloads, but can increase heat, power use and contention."
     }
 
     /// For new Windows 10 and 11 machines: Windows 11 reaches its desktop in 35 s with 6 cores and 42 s with 4; 8 are no
@@ -185,6 +201,7 @@ struct MachineSettings: Codable, Equatable {
     var name: String?
     var os: String?
     var cores = 4
+    var allowAdditionalCores = false // per-machine opt-in beyond the recommended performance-core maximum
     var memory = 8192
     var lowMemory = false // keep less translated code (CODE1_MB=64)
     var sound = true
@@ -225,7 +242,7 @@ struct MachineSettings: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case cores, sound, microphone, network, cd, cd2, cd3, cd4, display, hz, share, shares, suspended, image, installing, settingUp, name, os, diskSize, disk_size
         case disk2, disk3
-        case cpus, processors
+        case cpus, processors, allowAdditionalCores
         case memory, memoryMB, ram, memory_mb
         case lowMemory
         case cdImage, cdPath, cd_image, installISO, install_iso
@@ -306,6 +323,7 @@ struct MachineSettings: Codable, Equatable {
             return fallback
         }
         cores = int([.cores, .cpus, .processors], 4)
+        allowAdditionalCores = bool([.allowAdditionalCores])
         memory = int([.memory, .memoryMB, .ram, .memory_mb], 8192)
         lowMemory = bool([.lowMemory])
         sound = (try? c.decode(Bool.self, forKey: .sound)) ?? true
@@ -380,6 +398,7 @@ struct MachineSettings: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(cores, forKey: .cores)
+        if allowAdditionalCores { try c.encode(true, forKey: .allowAdditionalCores) }
         try c.encode(memory, forKey: .memory)
         try c.encode(lowMemory, forKey: .lowMemory)
         try c.encode(sound, forKey: .sound)
@@ -422,9 +441,11 @@ struct MachineSettings: Codable, Equatable {
         try c.encode(suspendOnQuit, forKey: .suspendOnQuit)
     }
 
+    var maximumCores: Int { Host.coreLimit(allowAdditionalCores: allowAdditionalCores) }
+
     func normalized() -> MachineSettings {
         var s = self
-        s.cores = min(Host.performanceCores, max(1, s.cores))
+        s.cores = min(s.maximumCores, max(1, s.cores))
         s.memory = min(Host.maxMemoryMB, max(2048, s.memory))
         if s.display.isEmpty { s.display = "1280x800" }
         s.shares = s.shares.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -462,6 +483,7 @@ struct SnapshotMeta: Codable {
     var name: String
     var date: String
     var cores: Int? = nil
+    var allowAdditionalCores: Bool? = nil
     var memory: Int? = nil
     var sound: Bool? = nil
     var microphone: Bool? = nil
@@ -573,7 +595,7 @@ enum Paths {
     static func firmware(_ name: String) -> URL? {
         let fm = FileManager.default
         if ClassicLook.on, name == "edk2-x86_64-code.fd" { // the same firmware with the earlier boot logo
-            let classic = resources.appendingPathComponent("edk2-x86_64-code-classic.fd")
+            let classic = resources.appendingPathComponent("edk2-x86_64-code-b.fd")
             if fm.fileExists(atPath: classic.path) { return classic }
         }
         let bundled = resources.appendingPathComponent(name)

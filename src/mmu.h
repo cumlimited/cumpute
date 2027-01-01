@@ -43,7 +43,7 @@
 #define JC_IX(tag) ((u32)((tag) ^ (tag) >> JC_SHIFT) & JC_MASK)
 #define E_REC 0x400000            // what the mirror was made from: a Recs for each slot and one for the upper half
 #define E_REG 0x700000            // the mirror's regions: a Regs for each slot and one for the upper half
-#define E_POOL 0xa00000           // table pool
+#define E_POOL 0xb00000           // table pool
 #define SLOTS 32
 #define E_SIZE 0x4000000          // 64 MiB per core
 #define RS_SIZE 0x10000
@@ -112,6 +112,7 @@ _Static_assert(E_REC + (SLOTS + 1) * sizeof(Recs) <= E_REG, "the records end bef
 enum { NREG = 4096, NLINES = 8192 }; // more groups than NLINES (256 MiB) take longer to check at a switch than to enter again
 typedef struct {
     u64 lines[NREG]; // which of its 64 groups of 8 pages may hold some
+    u64 hash[NREG];  // of what the guest's tables said about these groups when all of them were right; 0: not known
     u32 va[NREG];    // va >> 21, 27 bits
     u32 at[NREG];    // the engine offset of the region's level 2 entry
     u32 n, full;
@@ -286,6 +287,7 @@ static inline __attribute__((always_inline)) u32 reg_of(CPU *c, u64 va, u64 *e) 
         }
         q->n++, q->va[k] = v, q->at[k] = (u8 *)e - (u8 *)c, q->lines[k] = 0;
     }
+    q->hash[k] = 0;
     return k;
 }
 /* Enters a translation. 1: an older entry was replaced (the TLB may hold it), 0: none was, -1: no table left. */
@@ -321,8 +323,10 @@ static inline __attribute__((always_inline)) int mirror_map(CPU *c, u64 va, cons
             if (k < NREG)
                 *(volatile u64 *)e |= TD_NUM(k);
         }
-        if (*e & TD_HAS)
-            REGS(va >> 63 ? SLOTS : c->slot)->lines[TD_GET(*e)] |= 1ull << (va >> 15 & 63);
+        if (*e & TD_HAS) {
+            Regs *q = REGS(va >> 63 ? SLOTS : c->slot);
+            q->lines[TD_GET(*e)] |= 1ull << (va >> 15 & 63), q->hash[TD_GET(*e)] = 0;
+        }
     }
     e = t + (va >> 12 & 511);
     u64 old = *e;

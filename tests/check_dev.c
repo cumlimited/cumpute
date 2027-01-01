@@ -3337,6 +3337,9 @@ static void test_ps2(void) {
 void q35_test_frame(void); // q35.c built with Q35_TEST: one refresh tick synchronously, no tick thread
 u64 q35_test_vblank_ns(void);
 u64 q35_test_vblank_after(u64 now);
+u64 q35_test_vblank_next(u64 now, u64 last);
+void q35_test_vblank_free(void);
+void q35_display_tick(u64 at, u64 period);
 #define STEER_BAR 0xfc000000ull
 #define STEER_W 1280
 #define STEER_H 800
@@ -3927,6 +3930,43 @@ static void test_disp_hz(void) {
         snprintf(nm, sizeof nm, "disp-vblank-intervals-%u", rates[k]);
         check(nm, ok);
     }
+    // The refresh follows a display: from anywhere in a period, at the same rate, a multiple or a part of it, a little off. The
+    // display's times are up to 0.2 ms wrong and the thread wakes up to 0.3 ms late.
+    static const struct { u32 hz; u64 period; int follows; } disp_t[] = {
+        {60, 16666667, 1}, {60, 16683350, 1}, {120, 8333333, 1}, {120, 8341675, 1}, {120, 16666667, 1}, {60, 8341675, 1}, {240, 4166667, 1}, {30, 8333333, 1},
+        {60, 20000000, 0}, {60, 6944444, 0}, {1, 16806723, 0}, {4, 16666667, 0}, {60, 200000, 0}};
+    u32 rnd = 1;
+    for (unsigned k = 0; k < sizeof disp_t / sizeof *disp_t; k++)
+        for (int from = 0; from < 8; from++) {
+            char nm[64], b[16];
+            snprintf(b, sizeof b, "%u", disp_t[k].hz), setenv("HZ", b, 1);
+            q35_reset(), q35_test_vblank_free();
+            u64 t = q35_test_vblank_ns(), d = disp_t[k].period, less = t < d ? t : d, at = 1000000000000ull / t * t + t * (u64)from / 8;
+            u64 due = q35_test_vblank_next(at, 0), last = 0;
+            s64 lead = less < 8000000 ? (s64)less * 3 / 4 : 6000000, worst = 0;
+            int bad = 0, seen = 0;
+            for (u64 i = 0, end = at + 1200 * (t > d ? t : d); disp_t[k].follows && at < end; i++, at += d) {
+                rnd = rnd * 1103515245u + 12345;
+                q35_display_tick(at + (rnd >> 8) % 400001 - 200000, d);
+                while (due < at + d) { // one refresh: between this tick and the next
+                    if (last) bad |= due - last < t * 9 / 10 || due - last > t * 11 / 10;
+                    s64 e = (s64)((due + 1000 * less - at + (u64)lead) % less); // 0: exactly `lead` before a tick
+                    if (e > (s64)less / 2) e = (s64)less - e;
+                    if (i > 600) seen++, worst = e > worst ? e : worst;
+                    last = due;
+                    rnd = rnd * 1103515245u + 12345;
+                    due = q35_test_vblank_next(last + (rnd >> 8) % 300001, last + 1);
+                }
+            }
+            if (!disp_t[k].follows) { // it must not move at all
+                for (int i = 0; i < 300; i++, at += d) q35_display_tick(at, d);
+                bad = q35_test_vblank_after(t * 5) != t * 6, seen = 1000;
+            }
+            snprintf(nm, sizeof nm, "disp-lock-%u-%llu-%d", disp_t[k].hz, d, from);
+            check(nm, !bad && seen >= 100 && worst < (s64)less / 10);
+            if (bad || seen < 100 || worst >= (s64)less / 10) printf("  %s: bad %d, %d seen, at most %lld ns off\n", nm, bad, seen, worst);
+        }
+    q35_test_vblank_free();
     unsetenv("HZ");
     q35_reset();
     pci_w(0, 0x08, 0x10, 4, 0xf0000000);

@@ -488,7 +488,7 @@ final class MachineStore {
             if fm.fileExists(atPath: srcVars.path) { try cloneFile(srcVars, dest.appendingPathComponent("vars.fd")) }
             let settings = loadSettings(folder: folder)
             let meta = SnapshotMeta(name: name, date: ISO8601DateFormatter().string(from: Date()),
-                                    cores: settings.cores, memory: settings.memory,
+                                    cores: settings.cores, allowAdditionalCores: settings.allowAdditionalCores, memory: settings.memory,
                                     sound: settings.sound, microphone: settings.microphone,
                                     network: settings.network, networkMode: settings.networkMode.rawValue,
                                     portForwards: settings.portForwards)
@@ -604,6 +604,7 @@ final class MachineStore {
            let meta = try? JSONDecoder().decode(SnapshotMeta.self, from: data) {
             if let cores = meta.cores {
                 settings.cores = cores
+                settings.allowAdditionalCores = meta.allowAdditionalCores ?? false
                 changed = true
             }
             if let memory = meta.memory {
@@ -2699,7 +2700,7 @@ final class MachineManager: ObservableObject {
         var s = settings
         let stored = store.loadSettings(folder: machine.folder)
         if stored.suspended == true { // a suspended machine must resume on the hardware it was suspended on
-            s.cores = stored.cores; s.memory = stored.memory; s.sound = stored.sound; s.microphone = stored.microphone; s.network = stored.network; s.display = stored.display
+            s.cores = stored.cores; s.allowAdditionalCores = stored.allowAdditionalCores; s.memory = stored.memory; s.sound = stored.sound; s.microphone = stored.microphone; s.network = stored.network; s.display = stored.display
             s.hz = stored.hz; s.retina = stored.retina; s.integerScale = stored.integerScale; s.diskLight = stored.diskLight; s.fullscreen = stored.fullscreen; s.fullscreenScreen = stored.fullscreenScreen
             s.usb = stored.usb // the controller is part of the suspended hardware
             s.disk2 = stored.disk2; s.disk3 = stored.disk3

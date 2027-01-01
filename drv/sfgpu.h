@@ -13,7 +13,9 @@ enum { // registers in BAR 2, after the display's (sfdisp.c)
     SFR_DOORBELL = 0x648,                         // ring entries are waiting
     SFR_FLIP = 0x64c,                             // show this allocation from now on
     SFR_VERSION = 0x650,                          // read: the Mac's SF_VERSION; the driver writes 2 when it uses all of 128 MiB of screen memory
+    SFR_FEATURES = 0x654,                         // read: SFX bits; 0 from a Mac app that is older than they are
 };
+enum { SFX_READ = 1 };                            // SFC_READ is there
 enum { SF_VERSION = 1, SF_RING = 256, SF_PAGE = 4096 };
 #define SF_LOCAL_BASE 0x10000000000ull            // addresses of memory that only the Mac has: they only serve to tell things apart
 #define SF_LOCAL_SIZE 0x200000000ull
@@ -29,7 +31,7 @@ enum { SF_VERSION = 1, SF_RING = 256, SF_PAGE = 4096 };
 
 enum { SFE_NONE, SFE_SUBMIT, SFE_PREEMPT, SFE_ALLOC, SFE_FREE, SFE_CONTEXT_END };
 enum { SFK_TEXTURE, SFK_LINEAR };                 // LINEAR: in the guest's memory, through the aperture
-enum { SFA_PRIMARY = 1, SFA_SHARED = 2, SFA_CPU = 4, SFA_STD = 8 };
+enum { SFA_PRIMARY = 1, SFA_SHARED = 2, SFA_CPU = 4, SFA_STD = 8, SFA_READ = 16 }; // READ: a LINEAR one that only SFC_READ names
 typedef struct {
     sf32 dim, format, width, height, depth, mips, array, samples, bind, misc, stride; // D3D11's numbers; dim: 1 buffer, 2 to 4 textures of as many dimensions less one, 5 cube
 } SfDesc;
@@ -125,6 +127,7 @@ enum {
                       // rop3, colour (0xAARRGGBB), param (alpha blend: constant alpha | source has alpha << 8; ClearType: gamma; bit 16 filtered, 17 mirror x, 18 mirror y),
                       // source rect (ClearType: offset x and y from the destination to the coverage, its pitch in bytes, 0), destination rect, source pitch (0: the surface's own; else the source is a block of its own: pixel x, y at y * pitch + x * 4), n, n rects of the destination;
                       // ClearType's coverage (4 bytes a pixel) is at ((y + offset y) * pitch + (x + offset x) * 4) in the alpha surface's memory
+    SFC_READ,         // buffer, ref of a LINEAR allocation, bytes, flags, offset, number: the first bytes of it are the buffer's contents now; the number is written at the offset once they are copied (0 bytes: only that)
     SFC_COUNT
 };
 enum { SFU_DISCARD = 1, SFU_NOOVERWRITE = 2, SFU_FRESH = 4 }; // FRESH, with DISCARD: all that the program wrote follows, the rest need not be kept

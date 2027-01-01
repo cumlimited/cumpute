@@ -122,6 +122,8 @@ static void *time_thread(void *a) {
 static u32 native = 1280 | 800 << 16;
 static int native_set, native_pending; // the window asked for a size since startup; pending for the next tools hello
 static u64 software_until, resize_until, hello_until;
+static pthread_mutex_t pos_mu = PTHREAD_MUTEX_INITIALIZER; // pos_hold, and each change of pos_ok that goes with it
+static u64 pos_hold; // placement failed: hellos do not bring it back before then
 void guest_native(int w, int h) {
     __atomic_store_n(&native, (u32)w | (u32)h << 16, __ATOMIC_RELEASE);
     __atomic_store_n(&native_set, 1, __ATOMIC_RELEASE);
@@ -305,8 +307,13 @@ int guest_pos_busy(void) {
     return busy;
 }
 void guest_pos_off(int misses) {
-    if (__atomic_exchange_n(&pos_ok, 0, __ATOMIC_RELAXED) && misses)
-        fprintf(stderr, "guest tools: exact pointer off (%d misses)\n", misses);
+    pthread_mutex_lock(&pos_mu);
+    int was = __atomic_exchange_n(&pos_ok, 0, __ATOMIC_ACQ_REL);
+    // Tools older than type 8's "0" offer placement on Windows' permission question too, where it does nothing.
+    // Taking each offer would lose a second of the pointer's movement every time.
+    if (was && misses) pos_hold = now_ms() + 5000;
+    pthread_mutex_unlock(&pos_mu);
+    if (was && misses) fprintf(stderr, "guest tools: exact pointer off (%d misses)\n", misses);
 }
 int guest_cursor_hot(int *x, int *y) {
     int hot = __atomic_load_n(&cursor_hot, __ATOMIC_RELAXED);
@@ -341,7 +348,10 @@ void guest_reset(void) {
     __atomic_store_n(&resize_until, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&hello_until, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&software_until, 0, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&pos_mu);
+    pos_hold = 0;
     __atomic_store_n(&pos_ok, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pos_mu);
     pthread_cond_broadcast(&cv);
     pthread_cond_broadcast(&idle);
     pthread_mutex_unlock(&mu);
@@ -670,10 +680,13 @@ static int deliver(void) { // called with rxmu held; returns 1 if the frame was 
         __atomic_store_n(&hello_until, now_ms() + 10000, __ATOMIC_RELEASE);
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) fprintf(stderr, "guest tools: connected (no pointer placement)\n");
     }
-    if (type == GUEST_TYPE_POS && !paylen) {
+    if (type == GUEST_TYPE_POS && (!paylen || (paylen == 1 && pay[0] == '0'))) { // "0": Windows does not let the tools place it now
         u64 now = now_ms();
         __atomic_store_n(&hello_until, now + 10000, __ATOMIC_RELEASE);
-        __atomic_store_n(&pos_ok, 1, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&pos_mu);
+        if (paylen) pos_hold = 0; // these tools say themselves when they can again
+        if (paylen || now >= pos_hold) __atomic_store_n(&pos_ok, !paylen, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&pos_mu);
         pthread_mutex_lock(&mu);
         if (!time_hello) fprintf(stderr, "guest tools: connected\n"); // once per run: what the log shows when the pointer nudges
         int fresh = !time_hello || time_restore; // tools (re)started or resumed

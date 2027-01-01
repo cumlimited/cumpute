@@ -21,7 +21,7 @@ static class Check {
         for (int i = 0; i < 20; i++)
             try {
                 WebRequest q = WebRequest.Create("http://www.msftconnecttest.com/connecttest.txt");
-                q.Timeout = 3000;
+                q.Timeout = i == 0 ? 10000 : 3000; // the first one starts .NET's network code: 3.3 to 3.5 s
                 using (HttpWebResponse a = (HttpWebResponse)q.GetResponse()) Say(a.StatusCode == HttpStatusCode.OK ? "netok200" : "neterr");
             } catch (WebException) { Say("neterr"); }
         try {

@@ -202,46 +202,6 @@ enum Shards {
         return p
     }
 
-    struct Piece { let path: Path; let alpha, glint, seen: CGFloat; let tint: Int }
-
-    /// The pieces of a pane, `t` (0 to 1) after it was hit. Cracks run out from the place; then the pieces fly apart in depth, tumble,
-    /// flash when a side catches the light, and fall.
-    static func pane(_ box: CGRect, tilt: CGFloat, hit: CGPoint, _ t: CGFloat) -> [Piece] {
-        let nx = 10, ny = 6
-        func corner(_ i: Int, _ j: Int) -> CGPoint {
-            let k = j * 31 + i, u = CGFloat(i) / CGFloat(nx), v = CGFloat(j) / CGFloat(ny)
-            let dx = i == 0 || i == nx ? 0 : (noise(k) - 0.5) * 0.9 / CGFloat(nx), dy = j == 0 || j == ny ? 0 : (noise(k + 500) - 0.5) * 0.9 / CGFloat(ny)
-            return CGPoint(x: box.minX + (u + dx) * box.width, y: box.minY + (v + dy) * box.height + tilt * (1 - 2 * u) * (1 - v))
-        }
-        let crack = min(1, t / 0.09), reach = hypot(box.width, box.height) * 0.62
-        var out: [(z: CGFloat, piece: Piece)] = []
-        for j in 0..<ny { for i in 0..<nx {
-            let a = corner(i, j), b = corner(i + 1, j), c = corner(i + 1, j + 1), d = corner(i, j + 1)
-            for (n, tri) in ((i + j) % 2 == 0 ? [[a, b, c], [a, c, d]] : [[a, b, d], [b, c, d]]).enumerated() {
-                let k = (j * nx + i) * 2 + n, m = CGPoint(x: (tri[0].x + tri[1].x + tri[2].x) / 3, y: (tri[0].y + tri[1].y + tri[2].y) / 3)
-                let dx = m.x - hit.x, dy = m.y - hit.y, len = max(30, hypot(dx, dy)), near = max(0, 1 - len / reach)
-                let start = 0.07 + 0.07 * (1 - near) // the middle goes first
-                let fly = max(0, t - start) / (1 - start), far = 1 - pow(1 - fly, 3)
-                let push = box.width * (0.30 + 0.55 * noise(k + 90) + 0.25 * near) * far
-                let z = (noise(k + 33) - 0.35) * 1.5 * far, size = max(0.25, 1 + z) // some come towards the viewer
-                let turn = (noise(k + 7) - 0.5) * 5.5 * far, flip = (0.6 + noise(k + 61)) * 7 * far, lean = noise(k + 17) * 2 * .pi
-                let to = CGPoint(x: m.x + dx / len * push, y: m.y + dy / len * push * 0.85 - 40 * far * near + box.height * 0.9 * fly * fly)
-                let ca = cos(lean), sa = sin(lean), f = cos(flip) // turned about an axis in the pane: squeezed across it
-                var p = Path()
-                p.addLines(tri.map { q in
-                    var x = (q.x - m.x) * size, y = (q.y - m.y) * size
-                    let u = x * ca + y * sa, v = (-x * sa + y * ca) * f
-                    x = u * ca - v * sa; y = u * sa + v * ca
-                    return CGPoint(x: to.x + x * cos(turn) - y * sin(turn), y: to.y + x * sin(turn) + y * cos(turn))
-                })
-                p.closeSubpath()
-                let seen = crack * reach * 1.7 > len ? 1 : CGFloat(0)
-                out.append((z, Piece(path: p, alpha: fly <= 0 ? 1 : pow(1 - fly, 1.15), glint: fly <= 0 ? 0 : pow(abs(sin(flip * 1.0 + lean)), 10), seen: seen, tint: k % 4)))
-            }
-        } }
-        return out.sorted { $0.z < $1.z }.map(\.piece)
-    }
-
     /// The splinters round the edges of a window without machines: where (in parts of its size), how large, which way.
     static let scattered: [(x: CGFloat, y: CGFloat, r: CGFloat, angle: CGFloat, corners: Int)] = [
         (0.07, 0.20, 44, 0.4, 4), (0.15, 0.47, 25, 2.1, 3), (0.06, 0.74, 56, 1.2, 4), (0.21, 0.88, 30, 0.2, 3), (0.24, 0.13, 27, 1.7, 3), (0.13, 0.33, 11, 0.9, 3),
@@ -269,9 +229,10 @@ final class LeakEngine: NSObject, ObservableObject {
     private(set) var small = false // the name on the glass leaves room for how far the installation is
     private(set) var chips: [Chip] = []
     private(set) var bulges: [String: Spring] = [:] // the light beside the other running machines
-    private(set) var cover: CGFloat = 1 // how much of the picture the pane covers, 1 = as stopped
-    private(set) var burst: CGFloat = 1 // how far the pane has flown apart, 1 = all gone
-    private(set) var pulse: CGFloat = 1 // the light that runs along the bridge and round the frame once it has closed, 1 = over
+    private(set) var cover: CGFloat = 0 // while a system is installed: how much of the picture the rising pane covers
+    private(set) var frost = true       // the frosted pane is in front of the picture (FrostedPane)
+    private var broken = false          // where the pane is going: broken while the machine runs
+    weak var stage: ShatterStage?       // where it breaks
     private(set) var sweep: CGFloat = 1 // the band of light that crosses the glass when something happens, 1 = back in its place
     private(set) var spin = Spring()    // of the star, in degrees
     private var spinGoal: CGFloat = 0
@@ -301,6 +262,7 @@ final class LeakEngine: NSObject, ObservableObject {
         let now = look == .clean ? .off : GlassMotion.current
         guard motion != now else { return }
         motion = now
+        if now == .off { stage?.forget() }
         wake()
         notePicture()
     }
@@ -329,7 +291,7 @@ final class LeakEngine: NSObject, ObservableObject {
     private var on: Bool { running || state.panel != nil } // there is something on the right to hold on to
     var wrapped: CGFloat { wrap.x }
     /// While a system is installed the pane rises: from under a third of the picture to nearly all of it.
-    private var held: CGFloat { state.level.map { (0.365 + 0.58 * CGFloat($0)) / 0.70 } ?? 0 }
+    private var held: CGFloat { !running ? 0 : state.level.map { (0.365 + 0.58 * CGFloat($0)) / 0.70 } ?? 0 }
 
     func rowY(_ i: Int) -> CGFloat {
         let dy = state.rows.indices.contains(i) ? (rowOffsets[state.rows[i].id] ?? 0) : 0
@@ -439,9 +401,10 @@ final class LeakEngine: NSObject, ObservableObject {
         notePicture()
         if let p = new.panel { panelGoal = p == .new ? new.geometry.tallPanel : new.geometry.panel }
         if old.panel == nil || old.geometry != new.geometry || fill.x < 0.02 { panelRect = panelGoal }
-        if started, old.selected != new.selected { cover = running ? held : 1; coverSpeed = 0; burst = 1 } // another picture: nothing breaks
+        if started, old.selected != new.selected { cover = held; coverSpeed = 0; broken = running; frost = !broken; stage?.cancel() } // another picture: nothing breaks
         if !started || old.geometry.size.width == 0 { started = true; settle(); welcome(); return }
         if old.panel != new.panel { sweep = 0 }
+        if new.panel != nil && old.panel == nil || old.geometry != new.geometry { stage?.cancel() }
         if old.source != new.source, on, wrap.x > 0.3 || fill.x > 0.3, let last = ropes.indices.last, let (a, b) = ends() {
             ropes[last].letGo()          // the old one breaks while a new one sets out
             ropes.append(Rope(a: a, b: b))
@@ -458,8 +421,9 @@ final class LeakEngine: NSObject, ObservableObject {
         wake()
     }
 
-    /// For the snapshot renderer: shows the selected machine as running or stopped, whatever it is.
-    func pretend(running: Bool) {
+    /// For the snapshot renderer: shows the selected machine as running or stopped, or its system as installed so far, whatever it is.
+    func pretend(running: Bool, level: Double? = nil) {
+        state.level = level
         state.rows = state.rows.map { .init(id: $0.id, running: $0.id == state.selected ? running : $0.running) }
     }
 
@@ -471,7 +435,7 @@ final class LeakEngine: NSObject, ObservableObject {
     /// Straight to how things end up, without the way there.
     func settle() {
         let on = running
-        cover = on ? held : 1; coverSpeed = 0; burst = 1; pulse = 1; sweep = 1; spin = Spring(); spinGoal = 0
+        cover = held; coverSpeed = 0; broken = on; frost = !on; stage?.cancel(); sweep = 1; spin = Spring(); spinGoal = 0
         small = on && state.level != nil
         side = Flow(x: state.empty ? 0 : 1)
         scatter = Spring(x: 1)
@@ -526,24 +490,36 @@ final class LeakEngine: NSObject, ObservableObject {
         var moving = false
         let n = max(1, Int((dt / 0.0085).rounded(.up)))
         for _ in 0..<n { moving = advance(dt / CGFloat(n)) }
+        if manual, let stage, stage.playing { stage.step(Double(seconds)); moving = true }
         ticker.frame += 1
         busy = moving
         return moving || motion == .always
+    }
+
+    /// The pane breaks or comes back. Behind a panel, or when nothing is ready to break, it is simply gone or there.
+    private func breakPane() {
+        let gone = broken
+        if gone { sweep = 0; turn(360) }
+        let change = { [weak self] in
+            guard let self, self.broken == gone else { return }
+            self.frost = !gone
+            self.ticker.frame += 1
+        }
+        let id = state.selected
+        if state.panel == nil, let stage, gone ? stage.shatter(id, hide: change) : stage.mend(id, show: change) { return }
+        change()
     }
 
     private func advance(_ dt: CGFloat) -> Bool {
         time += dt
         var moving = false
         let on = running, g = state.geometry
-        // Starting: the pane breaks, the bridge leaves the sidebar, the frame closes, each before the last is done. Stopping: a new
-        // pane slides up over the picture.
-        if on, state.level == nil, cover > 0.45 { cover = 0; coverSpeed = 0; burst = 0; sweep = 0; turn(360) }
-        if burst < 1 { burst = min(1, burst + dt / 2.5); moving = true }
-        if pulse < 1 { pulse = min(1, pulse + dt / 1.15); moving = true }
+        // Starting: the pane breaks while the bridge leaves the sidebar and the frame closes. Stopping: the pieces fly together again.
+        if on != broken { broken = on; moving = true; breakPane() }
         if sweep < 1 { sweep = min(1, sweep + dt / 1.6); moving = true }
         if spin.step(to: spinGoal, stiffness: 26, damping: 5.4, dt: dt, rest: 0.05) { moving = true }
         else if spinGoal != 0 { spinGoal = 0; spin = Spring() } // whole turns: it looks the same
-        let goal = on ? held : wrap.x < 0.92 ? 1 : cover
+        let goal = self.held
         coverSpeed += ((goal - cover) * 46 - coverSpeed * 13.6) * dt
         cover += coverSpeed * dt
         if abs(coverSpeed) < 0.004, abs(goal - cover) < 0.002 { cover = goal; coverSpeed = 0 } else { moving = true }
@@ -552,14 +528,12 @@ final class LeakEngine: NSObject, ObservableObject {
         if state.empty, scatter.step(to: reaching ? 0.8 : 1, stiffness: 42, damping: 9, dt: dt, rest: 0.002) { moving = true }
         let held = ropes.last.map { $0.phase == .held || $0.phase == .oozing && $0.reach.x > 0.8 } ?? false
         let open = state.panel != nil
-        if self.on, side.x > 0.7, open || cover < 0.85 || state.level != nil, !(ropes.last.map { $0.phase == .held || $0.phase == .oozing } ?? false), let (a, b) = ends() {
+        if self.on, side.x > 0.7, !(ropes.last.map { $0.phase == .held || $0.phase == .oozing } ?? false), let (a, b) = ends() {
             ropes.append(Rope(a: a, b: b)); moving = true
         }
         if !self.on, wrap.x < 0.6, fill.x < 0.3, let last = ropes.indices.last, ropes[last].phase == .held || ropes[last].phase == .oozing { ropes[last].letGo(); moving = true }
         let close: CGFloat = on ? (held || wrap.x > 0.3 ? 1 : wrap.x) : 0
-        let closing = wrap.x < 1
-        if wrap.step(to: close, speed: on ? 1.5 : 1.7, dt: dt) { moving = true }
-        if closing, wrap.x >= 1, !open { pulse = 0; moving = true }
+        if wrap.step(to: close, speed: on ? 3.2 : 1.7, dt: dt) { moving = true }
         if panelRect != panelGoal {
             panelRect = mix(panelRect, panelGoal, 1 - exp(-dt * 16))
             if abs(panelRect.height - panelGoal.height) < 0.5 { panelRect = panelGoal }
@@ -578,7 +552,7 @@ final class LeakEngine: NSObject, ObservableObject {
                 }
                 moving = true
             }
-            moving = ropes[i].step(ropes[i].phase == .oozing && open ? dt * 2.2 : dt) || moving
+            moving = ropes[i].step(ropes[i].phase == .oozing ? dt * 2.2 : dt) || moving
         }
         ropes.removeAll { $0.gone }
 
@@ -976,105 +950,6 @@ struct LeakCanvas: View {
     }
 }
 
-/// What happens in front of everything when a machine starts: the pane breaks and its pieces fly across the window, with a flash, a
-/// ring and the star bursting through; and the light that runs round the finished frame. Only there while it lasts.
-struct BurstLayer: View {
-    let engine: LeakEngine
-    @ObservedObject private var ticker: LeakEngine.Ticker
-    init(engine: LeakEngine) { self.engine = engine; ticker = engine.ticker }
-
-    private static let star: CGImage? = CumputeAccent.mark.cgImage(forProposedRect: nil, context: nil, hints: nil)
-
-    var body: some View {
-        if engine.burst < 1 || engine.pulse < 1 {
-            GlassSurface(frame: ticker.frame) { [engine] c, _ in
-                if engine.pulse < 1 { Self.race(c, engine) }
-                if engine.burst < 1 { Self.shatter(c, engine.state.geometry.screen, engine.burst) }
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private static func color(_ v: UInt32, _ a: CGFloat) -> CGColor { LeakColor.hex(v).withAlphaComponent(min(1, max(0, a))).cgColor }
-
-    private static func glow(_ c: CGContext, _ at: CGPoint, _ r: CGFloat, _ v: UInt32, _ a: CGFloat) {
-        guard r > 0.5, a > 0.004, let g = CGGradient(colorsSpace: GlassPaint.space, colors: [color(0xFFFFFF, a), color(v, a * 0.55), color(v, 0)] as CFArray, locations: [0, 0.28, 1]) else { return }
-        c.drawRadialGradient(g, startCenter: at, startRadius: 0, endCenter: at, endRadius: r, options: [])
-    }
-
-    private static func shatter(_ c: CGContext, _ screen: CGRect, _ t: CGFloat) {
-        let top = screen.height * 0.345, box = CGRect(x: screen.minX, y: screen.minY + top, width: screen.width, height: screen.height - top)
-        let hit = CGPoint(x: screen.midX, y: box.minY + box.height * 0.42)
-        func part(_ a: CGFloat, _ b: CGFloat) -> CGFloat { min(1, max(0, (t - a) / (b - a))) }
-        // The flash and the ring.
-        let flash = t < 0.09 ? part(0.02, 0.09) : pow(1 - part(0.09, 0.42), 2)
-        glow(c, hit, screen.width * (0.25 + 0.5 * part(0.02, 0.4)), 0xC79BFF, 0.95 * flash)
-        for (n, v) in [UInt32(0x7FE3FF), 0xFF6FDB, 0xFFFFFF].enumerated() {
-            let p = part(0.07 + 0.02 * CGFloat(n), 0.62), out = 1 - pow(1 - p, 2.6), r = screen.width * 0.72 * out
-            guard p > 0, p < 1 else { continue }
-            c.setStrokeColor(color(v, 0.75 * pow(1 - p, 1.5))); c.setLineWidth(1.5 + 13 * (1 - out))
-            c.strokeEllipse(in: CGRect(x: hit.x - r, y: hit.y - r * 0.8, width: r * 2, height: r * 1.6))
-        }
-        // The star comes through where the pane was hit.
-        let grow = part(0.07, 0.50)
-        if let star, grow > 0, grow < 1 {
-            let big = 1 - pow(1 - grow, 3), side = screen.height * (0.12 + 1.0 * big)
-            c.saveGState()
-            c.setAlpha(grow < 0.35 ? 1 : pow(1 - (grow - 0.35) / 0.65, 1.4))
-            c.translateBy(x: hit.x, y: hit.y); c.rotate(by: -0.9 + 1.2 * big); c.scaleBy(x: 1, y: -1)
-            c.interpolationQuality = .medium
-            c.draw(star, in: CGRect(x: -side / 2, y: -side / 2, width: side, height: side))
-            c.restoreGState()
-        }
-        // The pieces, those nearest to the viewer last.
-        let edges: [UInt32] = [0xFFFFFF, 0xD9C6FF, 0xFF9BE6, 0x9BE8FF]
-        c.setLineJoin(.round)
-        for p in Shards.pane(box, tilt: LeakCover.Pane.tilt(screen.height), hit: hit, t) {
-            let path = p.path.cgPath
-            c.addPath(path); c.setFillColor(color(0x3A2F63, 0.46 * p.alpha)); c.fillPath()
-            c.addPath(path); c.setFillColor(color(edges[p.tint], (0.13 + 0.75 * p.glint) * p.alpha)); c.fillPath()
-            guard p.seen > 0 else { continue }
-            c.addPath(path); c.setLineWidth(1.4); c.setStrokeColor(color(edges[p.tint], 0.95 * p.alpha)); c.strokePath()
-        }
-        // Glitter.
-        let fly = part(0.08, 1)
-        if fly > 0, fly < 1 { for k in 0..<70 {
-            let a = Shards.noise(k + 900) * 2 * .pi, d = screen.width * (0.12 + 0.75 * Shards.noise(k + 1000)) * (1 - pow(1 - fly, 3))
-            let p = CGPoint(x: hit.x + cos(a) * d, y: hit.y + sin(a) * d * 0.8 + 190 * fly * fly), twinkle = 0.5 + 0.5 * sin(fly * 34 + CGFloat(k) * 1.7)
-            let r = (1.2 + 3.4 * Shards.noise(k + 1100)) * (1 - fly * 0.6), l = r * (1.4 + 2.2 * twinkle)
-            c.setFillColor(color(edges[k % 4], (1 - fly) * (0.35 + 0.65 * twinkle)))
-            c.addLines(between: [CGPoint(x: p.x - l, y: p.y), CGPoint(x: p.x - r * 0.25, y: p.y - r * 0.25), CGPoint(x: p.x, y: p.y - l), CGPoint(x: p.x + r * 0.25, y: p.y - r * 0.25),
-                                 CGPoint(x: p.x + l, y: p.y), CGPoint(x: p.x + r * 0.25, y: p.y + r * 0.25), CGPoint(x: p.x, y: p.y + l), CGPoint(x: p.x - r * 0.25, y: p.y + r * 0.25)])
-            c.fillPath()
-        } }
-    }
-
-    /// Two lights leave the selected machine, cross the bridge and run round the frame, one each way, until they meet.
-    private static func race(_ c: CGContext, _ engine: LeakEngine) {
-        guard let rope = engine.ropes.last, rope.phase == .held else { return }
-        let r = engine.state.geometry.screen.insetBy(dx: -6, dy: -6), y = min(max(rope.b.y, r.minY), r.maxY), t = engine.pulse, head = t * t * (3 - 2 * t)
-        let bridge = (0...8).map { rope.point(CGFloat($0) / 8) }
-        for up in [true, false] {
-            let (n, f) = up ? (r.minY, r.maxY) : (r.maxY, r.minY)
-            let way = bridge + [CGPoint(x: r.minX, y: y), CGPoint(x: r.minX, y: n), CGPoint(x: r.maxX, y: n), CGPoint(x: r.maxX, y: f), CGPoint(x: r.midX, y: f)]
-            var length = [CGFloat(0)]
-            for i in 1..<way.count { length.append(length[i - 1] + hypot(way[i].x - way[i - 1].x, way[i].y - way[i - 1].y)) }
-            func at(_ d: CGFloat) -> CGPoint {
-                let i = max(1, length.firstIndex { $0 >= d } ?? length.count - 1), k = (d - length[i - 1]) / max(0.001, length[i] - length[i - 1])
-                return CGPoint(x: way[i - 1].x + (way[i].x - way[i - 1].x) * k, y: way[i - 1].y + (way[i].y - way[i - 1].y) * k)
-            }
-            let front = length[length.count - 1] * head, fade = t < 0.85 ? 1 : (1 - t) / 0.15
-            for i in stride(from: 34, through: 0, by: -1) where front - CGFloat(i) * 9 > 0 {
-                let k = 1 - CGFloat(i) / 35, p = at(front - CGFloat(i) * 9), w = 1.5 + 4.5 * k
-                c.setFillColor(color(i < 2 ? 0xFFFFFF : i < 20 ? (up ? 0xFF5CD6 : 0x35C4F5) : 0xA27BFF, 0.6 * k * k * fade))
-                c.fillEllipse(in: CGRect(x: p.x - w, y: p.y - w, width: w * 2, height: w * 2))
-            }
-            glow(c, at(front), 34, up ? 0xFF6FDB : 0x6FDCFF, 0.95 * fade)
-        }
-    }
-}
-
 /// The chrome star: it turns when a machine starts, or under the pointer, and lands with the splinters in an empty window.
 struct StarMark: View {
     let engine: LeakEngine
@@ -1217,14 +1092,21 @@ enum StarArt {
     }()
 }
 
-/// The pane of frosted glass over a stopped machine's picture, with the machine's name on it. It breaks when the machine starts.
+/// The picture's glass: the frosted pane of a stopped machine, and the pane that rises, ribbed and cut at a slant, while a system is installed.
 struct LeakCover: View {
     let engine: LeakEngine
     @ObservedObject private var ticker: LeakEngine.Ticker
     let name: String
     let detail: String
     let picture: NSImage? // nil: something that moves is behind it
-    init(engine: LeakEngine, name: String, detail: String, picture: NSImage?) { self.engine = engine; ticker = engine.ticker; self.name = name; self.detail = detail; self.picture = picture }
+    let still: NSImage    // the machine's last picture, whatever it does now
+    init(engine: LeakEngine, name: String, detail: String, picture: NSImage?, still: NSImage) { self.engine = engine; ticker = engine.ticker; self.name = name; self.detail = detail; self.picture = picture; self.still = still }
+
+    private struct Wish: Equatable { let face: PaneFace?, moves: Bool }
+    private var face: PaneFace? {
+        guard let id = engine.state.selected, engine.state.level == nil, engine.state.panel == nil else { return nil }
+        return PaneFace(id: id, name: name, detail: detail, picture: still, screen: engine.state.geometry.screen, window: engine.state.geometry.size, running: engine.state.rows.first { $0.id == id }?.running ?? false)
+    }
 
     /// The pane's outline: its upper edge is cut at a slant.
     fileprivate struct Pane: Shape {
@@ -1263,7 +1145,8 @@ struct LeakCover: View {
     var body: some View {
         GeometryReader { geo in
             let top = geo.size.height * (1.045 - 0.70 * engine.cover), k = min(1, geo.size.width / 760), small = engine.small, pane = Pane(top: top)
-            ZStack(alignment: .topLeading) {
+            if engine.frost { FrostedPane(name: name, detail: detail, picture: still, size: geo.size) }
+            else if engine.cover > 0.002 { ZStack(alignment: .topLeading) {
                 Group {
                     if let soft = picture.flatMap(Frost.of) { Image(nsImage: soft).resizable().interpolation(.high).scaledToFill().frame(width: geo.size.width, height: geo.size.height) }
                     if picture == nil { Color(nsColor: LeakColor.hex(0x120E1E)).opacity(0.74) } else { // darker where the words are
@@ -1283,7 +1166,13 @@ struct LeakCover: View {
                 .shadow(color: .black.opacity(0.35), radius: 8, y: 1)
                 .frame(width: max(0, geo.size.width - 68 * k), alignment: .leading)
                 .offset(x: 34 * k, y: top + (small ? 30 : 48) * k)
-            }
+            } }
+        }
+        .onChange(of: face, initial: true) { _, new in if engine.manual, let new { engine.stage?.prepare(new) } }
+        .task(id: Wish(face: face, moves: engine.motion != .off)) {
+            guard !engine.manual, engine.motion != .off, let face else { return }
+            try? await Task.sleep(for: .milliseconds(350)) // while the window is resized or machines are looked through
+            if !Task.isCancelled { engine.stage?.prepare(face) }
         }
         .allowsHitTesting(false)
     }

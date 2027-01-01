@@ -176,7 +176,10 @@ be delivered without leaving the VM returns `2` from `vm_fault()`, and `sync` in
 `space_switch()` switches slots: each address space keeps a `Regs` list
 of the 2 MiB regions in which it has translations. `reg_check()` compares the mirror's
 own leaf entries there with the guest's entries, in groups of 8 pages, and clears those
-that the guest's tables no longer give; there is no limit on pages, but an address space
+that the guest's tables no longer give (`same_groups()` compares a whole group with vector
+instructions). When all of a region was right, it keeps a hash of the guest's entries, and
+while they hash to the same (`hash_groups()`) the mirror is not read at the next switch;
+`mirror_map()` clears the hash when it enters a translation. There is no limit on pages, but an address space
 with more than 256 MiB in use starts again, because checking would take longer than
 entering its pages anew. Pages that code came from also have a record with their last PTE
 and attributes in `Recs`: `rec_check()` returns whether code moved. If the upper half's
@@ -640,7 +643,8 @@ the icon from `app/AppIcon.icon` (Xcode 26 or later; otherwise `app/icon.png`), 
 bundles the firmware, `build/driver.iso` and the files new machines are made from (`Contents/Resources/setup`,
 found through `Paths.setupFiles`) into `Contents/Resources`. `Models.swift`
 defines `MachineSettings` (Codable with tolerant old-key aliases and `normalized()`
-clamping cores to the host's performance cores/8, memory to 2 GiB–3/4 RAM, refresh
+clamping cores to the host's performance cores/8 or, with the per-machine experimental
+opt-in, physical cores/8, memory to 2 GiB–3/4 RAM, refresh
 1–360 Hz, trim share/CD/image paths; the seven settings add port forwards, a second
 CD and extra disks, Retina/full-screen/screen, clipboard/drop toggles and a `shares`
 list (a legacy single `share` still loads), keyboard/release modes, CPU limit with

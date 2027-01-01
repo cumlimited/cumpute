@@ -8,6 +8,7 @@ osslsigncode sign -certs "$KEY/sf.pem" -key "$KEY/sf.key" -h sha256 -in out/cat/
 cp out/cat/sfkm.sys out/cat/sfkm.inf out/cat/sfum.dll out/cat/sfum32.dll cd/setup.cmd cd/remove.cmd out/cd/
 sed 's/$/\r/' ../LICENSE > out/cd/LICENSE.txt # Windows line ends, for Notepad
 if [ -f out/sftools.exe ]; then cp out/sftools.exe out/cd/; fi # tools/guest/build.sh
+if [ -f out/sfmark.exe ]; then cp out/sfmark.exe "out/cd/Hide Test Mode Text.exe"; fi # tools/mark/build.sh
 if [ -f out/gl/sfgl.dll ]; then cp out/gl/sfgl.dll out/gl/sfgl32.dll out/gl/Mesa-License.txt cd/opengl.cmd out/cd/; fi # OpenGL (gl/build.sh)
 mkdir out/cd/linux; cp ../tools/linux/README.md ../tools/linux/install.sh ../tools/linux/sfagent.c ../tools/linux/nautilus-superfast.c ../tools/linux/sfagent.service \
   ../tools/linux/sfresize ../tools/linux/sfresize-gnome out/cd/linux/ # Linux: sudo sh install.sh from a copy (docs/LINUX.md)

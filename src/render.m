@@ -965,8 +965,12 @@ static Store *renew(Res *__unsafe_unretained r) {
         r->spare[r->nspare++] = old, spare_bytes += r->size;
     return s;
 }
-// UPDATE borrows the handle slot, other callers hold their destination through the copy.
-static void write_buffer(Res *__unsafe_unretained r, u32 x, const void *b, u32 n, int flags) {
+// UPDATE borrows the handle slot, other callers hold their destination through the copy. Without b the data is in the guest's memory at `from`.
+static inline void upload_from(u8 *dst, const void *b, u64 from, u32 n) {
+    if (b) upload_bytes(dst, b, n);
+    else linear(from, dst, n, 0);
+}
+static inline __attribute__((always_inline)) void write_buffer_from(Res *__unsafe_unretained r, u32 x, const void *b, u64 from, u32 n, int flags) {
     if (x > r->size || n > r->size - x || !n)
         return;
     if (r->lin) {
@@ -977,10 +981,11 @@ static void write_buffer(Res *__unsafe_unretained r, u32 x, const void *b, u32 n
         return;
     }
     if (r->s->use <= done || flags & SFU_NOOVERWRITE)
-        upload_bytes(bytes(r->s) + x, b, n);
+        upload_from(bytes(r->s) + x, b, from, n);
     else if (r->gpu || (r->size > 1 << 20 && n < r->size / 4 && !(flags & SFU_DISCARD))) {
         Store *s = store(n, 0);
-        memcpy(bytes(s), b, n);
+        if (!s) return;
+        upload_from(bytes(s), b, from, n);
         s->use = r->s->use = serial;
         if (!(x & 3) && !(n & 3))
             [blit() copyFromBuffer:s->b sourceOffset:s->off toBuffer:r->s->b destinationOffset:r->s->off + x size:n];
@@ -1004,7 +1009,7 @@ static void write_buffer(Res *__unsafe_unretained r, u32 x, const void *b, u32 n
             if (old) preserve_ranges(dst, old, x, n, r->size);
             r->s = replacement;
         }
-        upload_bytes(dst + x, b, n);
+        upload_from(dst + x, b, from, n);
         r->gen++;
         if (!re || g->nine)
             g->dirty = D_FULL;
@@ -1012,6 +1017,7 @@ static void write_buffer(Res *__unsafe_unretained r, u32 x, const void *b, u32 n
             g->dirty |= r->bindings;
     }
 }
+static void write_buffer(Res *__unsafe_unretained r, u32 x, const void *b, u32 n, int flags) { write_buffer_from(r, x, b, 0, n, flags); }
 
 /* ---- views ---- */
 static MTLTextureType ttype(int dim, int cube) {
@@ -2716,6 +2722,7 @@ static int ready_compute(MTLSize *group) {
 }
 
 #include "expand.h"
+#include <arm_neon.h>
 
 /* ---- commands ---- */
 // The context owns each page and its slots until set_object on the GPU thread.
@@ -2889,7 +2896,7 @@ static void query_end(RState *q, Res *r, u32 off) {
     }];
 }
 static const uint8_t arity[SFC_COUNT] = { // words that must be there, after the first
-    [SFC_SHADER9] = 3, [SFC_SET9] = 2, [SFC_FILL9] = 7, [SFC_BLT9] = 11, [SFC_GDI] = 17,
+    [SFC_SHADER9] = 3, [SFC_SET9] = 2, [SFC_FILL9] = 7, [SFC_BLT9] = 11, [SFC_GDI] = 17, [SFC_READ] = 6,
     [SFC_SO_DECL] = 8, [SFC_SET_SO] = 1,
     [SFC_MAP] = 2, [SFC_BLT] = 12, [SFC_FILL] = 3, [SFC_RESOURCE] = 13, [SFC_VIEW] = 10, [SFC_BLOB] = 3, [SFC_SHADER] = 4, [SFC_LAYOUT] = 2, [SFC_BLEND] = 67, [SFC_DEPTH] = 15, [SFC_RASTER] = 10, [SFC_SAMPLER] = 14, [SFC_QUERY] = 2, [SFC_DESTROY] = 1,
     [SFC_UPDATE] = 11, [SFC_COPY] = 13, [SFC_COPY_ALL] = 2, [SFC_RESOLVE] = 5, [SFC_MIPS] = 1, [SFC_CLEAR_RT] = 5, [SFC_CLEAR_DS] = 4, [SFC_CLEAR_UAV] = 6, [SFC_STRUCT_COUNT] = 3, [SFC_SET_VB] = 2, [SFC_SET_IB] = 3, [SFC_SET_TOPOLOGY] = 1, [SFC_SET_LAYOUT] = 1,
@@ -2933,6 +2940,47 @@ static id<MTLTexture> scratch_copy(id<MTLTexture> t) { // a copy of the first le
         return nil;
     [blit() copyFromTexture:v sourceSlice:0 sourceLevel:0 sourceOrigin:org(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:c destinationSlice:0 destinationLevel:0 destinationOrigin:org(0, 0, 0)];
     return c;
+}
+static int differs(const u8 *a, const u8 *b, u32 n) {
+    u32 i = 0;
+    for (; i + 128 <= n; i += 128) {
+        uint8x16_t x = vdupq_n_u8(0);
+        for (u32 k = 0; k < 128; k += 16)
+            x = vorrq_u8(x, veorq_u8(vld1q_u8(a + i + k), vld1q_u8(b + i + k)));
+        if (vmaxvq_u8(x))
+            return 1;
+    }
+    return memcmp(a + i, b + i, n - i) != 0;
+}
+// The program added to a buffer and promised to leave alone what earlier draws use: the pages that changed go into the same storage.
+static void read_changes(Res *__unsafe_unretained r, u64 from, u32 n) {
+    u8 *dst = bytes(r->s), page[SF_PAGE];
+    for (u32 at = 0, k; at < n; at += k) {
+        k = MIN(n - at, SF_PAGE - (u32)((from + at) & (SF_PAGE - 1)));
+        u64 a = from + at - SF_APERTURE_BASE, pfn = a < SF_APERTURE_SIZE ? gart[a / SF_PAGE] : 0;
+        const u8 *src = pfn ? guest(pfn << 12) : NULL;
+        if (!src || !differs(dst + at, src + (a & (SF_PAGE - 1)), k))
+            continue;
+        memcpy(page, src + (a & (SF_PAGE - 1)), k); // the program may be writing to this page
+        memcpy(dst + at, page, k);
+    }
+}
+// SFC_READ: the program wrote straight into memory that Windows keeps in the aperture. It writes there again once it sees the number.
+static int read_buffer(const u32 *a, const SfRef *ref, u32 nref) {
+    RAlloc *m = a[1] < nref ? allocs[@(ref[a[1]].id)] : nil;
+    u64 at = m ? ref[a[1]].address : 0;
+    if (!m || m->a.kind != SFK_LINEAR || !(m->a.flags & SFA_READ) || at < SF_APERTURE_BASE || a[4] & 3 || a[4] < a[2] || (u64)a[4] + 4 > m->a.size)
+        return 0;
+    Res *r = typed(a[0], Res.class);
+    if (r && r->d.dim == 1 && !r->lin && r->s) {
+        if (a[3] & SFU_NOOVERWRITE && !r->gpu && a[2] <= r->size)
+            read_changes(r, at, a[2]);
+        else
+            write_buffer_from(r, 0, NULL, at, a[2], a[3] & ~SFU_NOOVERWRITE);
+    }
+    atomic_thread_fence(memory_order_release);
+    linear(at + a[4], (void *)(a + 5), 4, 1);
+    return 1;
 }
 static int kernel_command(u32 op, const u32 *a, u32 n, const SfRef *ref, u32 nref) {
     switch (op) {
@@ -3022,6 +3070,7 @@ static int command_make(u32 op, const u32 *a, u32 n, const SfRef *ref, u32 nref)
     case SFC_SET9: return set9(a, n);
     case SFC_FILL9: case SFC_BLT9: return quad9(a, n, op == SFC_BLT9);
     case SFC_NOP: return 1;
+    case SFC_READ: return read_buffer(a, ref, nref);
     case SFC_MAP: case SFC_BLT: case SFC_FILL: case SFC_GDI: leaves = 1; return kernel_command(op, a, n, ref, nref);
     case SFC_RESOURCE: {
         if (a[1] != ~0u) {
@@ -3692,6 +3741,8 @@ static int only_drawing(const u8 *b, u32 size) {
         const SfRef *ref = (const void *)(h + 1);
         for (u32 i = 0; i < h->refs; i++) {
             RAlloc *a = allocs[@(ref[i].id)];
+            if (a && a->a.kind == SFK_LINEAR && a->a.flags & SFA_READ && ref[i].id != flip_have)
+                continue; // SFC_READ is through with it
             if (!a || a->a.kind != SFK_TEXTURE || (a->a.flags & SFA_CPU) || ref[i].id == flip_have || ref[i].address >= SF_APERTURE_BASE)
                 return 0;
         }
