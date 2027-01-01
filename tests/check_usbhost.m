@@ -28,6 +28,13 @@ static NSMutableData *buffer;
     aborts++;
     return YES;
 }
+- (BOOL)configureWithValue:(NSUInteger)value matchInterfaces:(BOOL)match error:(NSError **)error {
+    if (value) {
+        if (error) *error = [NSError errorWithDomain:@"Synthetic USB" code:1 userInfo:nil];
+        return NO;
+    }
+    return YES;
+}
 - (void)destroy { destroyed++; }
 @end
 @interface Interface : Fixture
@@ -58,14 +65,40 @@ int main(void) {
         unsigned v;
         assert(hex("0x1234", &v, 4) && v == 0x1234 && hex("abCD0000", &v, 8) && v == 0xabcd0000);
         assert(!hex("-1", &v, 8) && !hex("", &v, 4) && !hex("10000", &v, 4));
+        UsbDevice selected = {.location = 0x12345678, .vid = 0x1234, .pid = 0x5678, .registry_id = 100};
+        UsbDevice replacement = selected;
+        replacement.registry_id = 101;
+        assert(usb_same_device(&selected, &selected));
+        assert(!usb_same_device(&selected, &replacement)); // same port and VID/PID, new registry object
+        setenv("XHCI", "0", 1);
+        assert(usb_change((UsbDevice){0}, selected) == USB_SELECT_DISABLED);
         setenv("XHCI", "1", 1);
+        UsbDevice unverified = selected;
+        unverified.registry_id = 0;
+        assert(usb_change((UsbDevice){0}, unverified) == USB_SELECT_STALE);
         usb_control("detach 00000000"); // initializes the worker without enumerating
         dispatch_sync(worker, ^{
             device = (id)[Fixture new];
             pipes[0x81] = (id)[Fixture new];
             connection = 0x101;
             location = 0x12345678;
+            set_attached(selected);
         });
+        assert(usb_change((UsbDevice){0}, replacement) == USB_SELECT_STALE);
+        assert(usb_change(replacement, (UsbDevice){0}) == USB_SELECT_STALE);
+        assert(usb_change(selected, selected) == USB_SELECT_OK);
+        assert(usb_change(selected, unverified) == USB_SELECT_STALE);
+        assert(usb_connection() && !destroyed);
+        UsbRequest *configuration = calloc(1, sizeof *configuration);
+        configuration->connection = usb_connection();
+        memcpy(configuration->setup, (uint8_t[]){0, 9, 1, 0, 0, 0, 0, 0}, 8);
+        usb_submit(configuration); drain();
+        assert(usb_take() == configuration && configuration->code == 6 && get_attached().config_failed);
+        configuration->setup[2] = 0;
+        usb_submit(configuration); drain();
+        assert(usb_take() == configuration && configuration->code == 1 && get_attached().config_failed);
+        free(configuration);
+        dispatch_sync(worker, ^{ pipes[0x81] = (id)[Fixture new]; });
         UsbRequest *r = job(0);
         drain();
         assert(usb_take() == r && r->code == 1 && r->actual == 4 && !memcmp(r->data, "abcd", 4));
@@ -119,13 +152,15 @@ int main(void) {
         r = job(0x81);
         usb_control("detach 12345679");
         assert(usb_connection() && !destroyed);
-        usb_control("detach 12345678");
+        assert(usb_change(selected, (UsbDevice){0}) == USB_SELECT_OK);
+        assert(usb_change(selected, (UsbDevice){0}) == USB_SELECT_STALE);
+        assert(usb_change((UsbDevice){0}, (UsbDevice){0}) == USB_SELECT_OK);
         assert(!usb_connection() && destroyed == 1 && aborts == 3);
         assert(usb_take() == r && r->code == 4);
         free(r);
         saved(kIOReturnAborted, 0);
         drain();
-        assert(!usb_take() && kicks == 9);
+        assert(!usb_take() && kicks == 11);
     }
     puts("USB host worker OK");
 }

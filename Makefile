@@ -45,6 +45,8 @@ build/check_hda_pace: tests/check_hda_pace.c build/hda.o build/audio.o build/sna
 	$(CC) $(CFLAGS) $^ -framework AudioToolbox -framework CoreAudio -o $@
 build/check_usbhost: tests/check_usbhost.m src/usbhost.m src/usb.h | build
 	$(CC) $(CFLAGS) -fobjc-arc $< $(USB) -framework Foundation -o $@
+build/check_usbmenu: tests/check_usbmenu.m src/usbmenu.h src/usb.h | build
+	$(CC) $(CFLAGS) -fobjc-arc $< -framework Cocoa -o $@
 build/check_uhci: tests/check_uhci.c src/uhci.c src/uhci.h src/xhci.c src/xhci.h src/usb.h src/snap.c | build
 	$(CC) $(CFLAGS) $(SAN) tests/check_uhci.c src/uhci.c src/xhci.c src/snap.c -o $@
 build/check_xhci: tests/check_xhci.c build/xhci.o build/snap.o
@@ -199,7 +201,7 @@ check_fwlogo: build/edk2-x86_64-code-cumpute.fd
 FWLOGO_TEST = check_fwlogo
 endif
 
-test: $(FWLOGO_TEST) build/resume.x86 app check_sm3 check_geo check_nine all build/x87.ros build/x87.arm build/check_hda build/check_hda_pace build/check_audio build/check_net build/check_dav build/check_sfdrop build/check_dav_fuzz build/check_dev build/check_guest build/check_clipimg build/check_drop build/check_keys build/check_snap build/snapinfo build/check_tone build/check_aml build/busy.x86 build/gs.x86 build/sys.x86 build/check_memory build/check_snap_asan build/check_xhci build/check_uhci build/check_vgpu build/check_window build/check_usbhost build/check_sfagent build/check_vex build/check_avx build/check_xsave build/fuzz_guest build/check_net_fuzz build/fuzz_snap build/check_decode build/fillrom.bin
+test: $(FWLOGO_TEST) build/resume.x86 app check_sm3 check_geo check_nine all build/x87.ros build/x87.arm build/check_hda build/check_hda_pace build/check_audio build/check_net build/check_dav build/check_sfdrop build/check_dav_fuzz build/check_dev build/check_guest build/check_clipimg build/check_drop build/check_keys build/check_snap build/snapinfo build/check_tone build/check_aml build/busy.x86 build/gs.x86 build/sys.x86 build/check_memory build/check_snap_asan build/check_xhci build/check_uhci build/check_vgpu build/check_window build/check_usbhost build/check_usbmenu build/check_sfagent build/check_vex build/check_avx build/check_xsave build/fuzz_guest build/check_net_fuzz build/fuzz_snap build/check_decode build/fillrom.bin
 	build/check_snap build/check_snap.snap
 	sh tests/check_snapinfo.sh
 	build/check_memory
@@ -220,6 +222,7 @@ test: $(FWLOGO_TEST) build/resume.x86 app check_sm3 check_geo check_nine all bui
 	build/check_vgpu
 	build/check_window
 	build/check_usbhost
+	build/check_usbmenu
 	build/check_audio
 	build/check_tone
 	build/check_net
@@ -270,7 +273,7 @@ build/sm4.o: src/sm4.h src/tess.h
 build/window.o: src/cliphash.h src/screen_diff.h
 build/window.o build/metal.o build/render.o: build/%.o: src/%.m src/cpu.h src/pc.h src/q35.h src/gpu.h src/guest.h src/clipbmp.h src/drop.h src/keys.h src/hda.h src/usb.h | build
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
-build/window.o: src/usb.h
+build/window.o: src/usb.h src/usbmenu.h
 # Darwin ld needs explicit permission for each absent weak import.
 SNAP_OPT = $(foreach d,pc q35 hda net guest gpu,-Wl,-U,_$(d)_save -Wl,-U,_$(d)_load) -Wl,-U,_q35_shot
 build/suspend.o build/pc.o build/pc_test.o: src/vp.h src/guest.h

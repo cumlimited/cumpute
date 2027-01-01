@@ -395,7 +395,10 @@ other settings apply when the machine is off.
 - **USB and game controllers** — off by default (on for new Haiku machines;
   disabled on Windows XP x64). Mac game controllers work in the guest as Xbox
   360 controllers. Other USB devices can be passed through under **Devices →
-  USB Devices** (experimental, not for Windows 7 or Vista).
+  USB Devices** (experimental, not for Windows 7 or Vista). Select one device by
+  name and VID:PID (identical devices also show the port), or **No device** to disconnect.
+  Confirm before switching. The menu warns about host drivers, unsupported
+  devices and failed guest USB setup. For details see [USB.md](USB.md).
 - **Shared folders** — click **Add Folder…** or **Remove**. See
   [Shared folders](#shared-folders).
 

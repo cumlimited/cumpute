@@ -41,10 +41,17 @@ uint64_t usb_connection(void); // generation and xHCI speed ID in low byte, zero
 void usb_submit(UsbRequest *);
 void usb_cancel(UsbRequest *);
 UsbRequest *usb_take(void);
+typedef enum { USB_SUPPORT_CANDIDATE, USB_SUPPORT_DRIVER_PRESENT, USB_SUPPORT_UNSUPPORTED } UsbSupport;
 typedef struct UsbDevice { // one host device, as usb list prints it
     unsigned location, vid, pid;
     char name[64];
     int attached;
+    uint64_t registry_id; // identity of this enumeration, never a remembered port
+    UsbSupport support; // advisory: a matched driver does not prove exclusive ownership
+    int config_failed; // last guest SET_CONFIGURATION failed, only for current selection
 } UsbDevice;
+typedef enum { USB_SELECT_OK, USB_SELECT_DISABLED, USB_SELECT_STALE,
+               USB_SELECT_UNAVAILABLE, USB_SELECT_OPEN_FAILED } UsbSelectResult;
+UsbSelectResult usb_change(UsbDevice previous, UsbDevice next); // zero identities mean No device; worker-serialized
 int usb_devices(UsbDevice *devices, int max); // devices filled, -1 when XHCI is off
 void usb_control(const char *args);
