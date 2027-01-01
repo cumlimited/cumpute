@@ -6291,6 +6291,136 @@ static void test_serial_threaded(void) {
     pc_power_on();
 }
 
+void pc_serial3_test_hook(void (*fn)(int event));
+static volatile int serial_hook_event, serial_hook_entered, serial_hook_release;
+static void serial_test_hook(int event) {
+    if (__atomic_load_n(&serial_hook_event, __ATOMIC_SEQ_CST) != event) return;
+    __atomic_store_n(&serial_hook_event, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_entered, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&serial_hook_release, __ATOMIC_SEQ_CST)) usleep(1000);
+    __atomic_store_n(&serial_hook_release, 0, __ATOMIC_SEQ_CST);
+}
+static void serial_hook_arm(int event) {
+    __atomic_store_n(&serial_hook_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_event, event, __ATOMIC_SEQ_CST);
+}
+static int serial_hook_wait(void) {
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&serial_hook_entered, __ATOMIC_SEQ_CST)) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+static void serial_hook_release_now(void) { __atomic_store_n(&serial_hook_release, 1, __ATOMIC_SEQ_CST); }
+
+// Guest restart while a host write is in flight: the old result must not advance
+// the cleared queue (which used to wrap and stream garbage to the port).
+static void test_serial_reset_during_write(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-epoch-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-epoch-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(2);
+    io_out(0x3e8, 1, 'A');
+    check("com3-epoch-write-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the worker is about to call write()
+    serial_hook_release_now();
+    usleep(50000);
+    char buf[16];
+    int total = 0;
+    for (;;) {
+        ssize_t n = read(fds[1], buf, sizeof buf);
+        if (n <= 0) break;
+        total += (int)n;
+        if (total > 4) break;
+    }
+    check("com3-epoch-no-flood", total <= 1);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'B');
+    char got = 0;
+    for (int i = 0; i < 1000 && !got; i++) {
+        if (read(fds[1], &got, 1) == 1) break;
+        got = 0;
+        usleep(1000);
+    }
+    eq("com3-epoch-new-session", got, 'B');
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
+}
+
+// A line change made while serial3_apply_line is running must still be applied.
+static void test_serial_line_change_in_flight(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-line-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-line-attach", pc_serial3_set_fd(slave, 1));
+    serial_hook_arm(1);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3); // 9600 8N1 queued
+    check("com3-line-apply-in-flight", serial_hook_wait());
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 while 8N1 is being applied
+    serial_hook_release_now();
+    struct termios t;
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-line-change-not-lost", ok);
+    if (!ok) tcgetattr(slave, &t);
+    eq("com3-line-final-baud", cfgetospeed(&t), B9600);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
+// Bytes from a read that was under way while loopback switched on and off must
+// not reach the guest.
+static void test_serial_loopback_during_read(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-readloop-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-readloop-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(3);
+    check("com3-readloop-in-flight", serial_hook_wait());
+    check("com3-readloop-host-byte", write(fds[1], "Q", 1) == 1);
+    io_out(0x3ec, 1, 0x10); // loopback on
+    io_out(0x3ec, 1, 8);    // loopback off again while read() is under way
+    serial_hook_release_now();
+    usleep(30000);
+    eq("com3-readloop-byte-dropped", io_in(0x3ed, 1) & 1, 0);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
+}
+
 static void test_rtc_pm_serial(void) {
     pc_power_on();
     c.sfl = IF;
@@ -8694,6 +8824,9 @@ int main(int argc, char **argv) {
     test_serial_duplex();
     test_serial_tty();
     test_serial_threaded();
+    test_serial_reset_during_write();
+    test_serial_line_change_in_flight();
+    test_serial_loopback_during_read();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

@@ -1338,10 +1338,14 @@ static u32 serial3_div = 1;
 static u8 serial3_lcr = 3;
 static int serial3_host_dirty;
 static int serial3_discard_pending, serial3_loopback, serial3_modem_bits, serial3_modem_dirty, serial3_modem_warned;
+static int serial3_line_applying; // the worker is between unlock and relock in serial3_apply_line
+static u32 serial3_epoch; // bumped whenever the device resets or (dis)connects; host calls compare it after returning
 static char serial3_reason[160];
 #ifdef PC_TEST
 static int serial3_test_auto, serial3_test_request;
+static void (*serial3_test_hook)(int event);
 static void serial3_test_sync(void);
+void pc_serial3_test_hook(void (*fn)(int)) { serial3_test_hook = fn; }
 #endif
 static void serial3_clear_locked(void) {
     serial3_r = serial3_w = 0;
@@ -1351,12 +1355,18 @@ static void serial3_clear_locked(void) {
     serial3_modem_dirty = 0;
     ST(serial3_due, 0);
 }
+// Bump the session epoch so results of host calls that were already under way
+// are discarded by the worker. Call with serial3_mu held.
+static void serial3_bump_locked(void) {
+    serial3_epoch++;
+    serial3_clear_locked();
+}
 // Called by the guest side (under pc_lock) or by the serial thread itself.
 static void serial3_disconnect_locked(const char *reason) {
     if (LD(serial3_connected) && reason && !serial3_reason[0])
         snprintf(serial3_reason, sizeof serial3_reason, "%s", reason);
     ST(serial3_connected, 0);
-    serial3_clear_locked();
+    serial3_bump_locked();
     pthread_cond_signal(&serial3_cv);
 }
 // All tty syscalls run on this thread, outside the device lock, so a stuck
@@ -1394,7 +1404,7 @@ int pc_serial3_set_fd(int fd, int transmit) {
     while (serial3_busy)
         pthread_cond_wait(&serial3_idle_cv, &serial3_mu);
     int old = serial3_fd;
-    serial3_clear_locked();
+    serial3_bump_locked();
     serial3_reason[0] = 0;
     serial3_fd = fd;
     ST(serial3_connected, fd >= 0);
@@ -1451,11 +1461,12 @@ static void serial3_line(struct Ua *u) {
     }
     if (serial3_lr != serial3_lw) {
         struct Serial3Line *last = &serial3_lines[(serial3_lw - 1) % 32];
+        int inFlight = serial3_line_applying && serial3_lw - serial3_lr == 1;
         if (last->div == div && last->lcr == lcr) {
             pthread_mutex_unlock(&serial3_mu);
             return;
         }
-        if (last->at == serial3_w) {
+        if (!inFlight && last->at == serial3_w) {
             last->div = div; last->lcr = lcr;
             pthread_mutex_unlock(&serial3_mu);
             return;
@@ -1538,9 +1549,12 @@ static int serial3_modem_host(int fd, int bits_req) { // 0: applied; 1: driver d
     return ioctl(fd, TIOCMSET, &bits) != 0;
 }
 // One pass of host I/O. Called with serial3_mu held; returns with it held.
+// Every host call runs without serial3_mu; serial3_epoch is captured before it
+// and checked after, so a reset, close or new connection discards stale results.
 static void serial3_step_locked(void) {
     int fd = serial3_fd;
     if (fd < 0 || !LD(serial3_connected)) return;
+    u32 epoch = serial3_epoch;
     u64 now = host_ns();
     ST(serial3_due, now + 10000000);
     // Line changes wait behind earlier queued bytes and for host output to drain.
@@ -1549,15 +1563,20 @@ static void serial3_step_locked(void) {
         if (serial3_div == line.div && serial3_lcr == line.lcr) { serial3_lr++; continue; }
         int dirty = serial3_host_dirty;
         const char *why = 0;
+        serial3_line_applying = 1;
         pthread_mutex_unlock(&serial3_mu);
+#ifdef PC_TEST
+        if (serial3_test_hook) serial3_test_hook(1);
+#endif
         int r = serial3_apply_line(fd, line, dirty, &why);
         pthread_mutex_lock(&serial3_mu);
-        if (!LD(serial3_connected)) return;
+        serial3_line_applying = 0;
+        if (serial3_epoch != epoch || !LD(serial3_connected)) return;
         if (r < 0) { serial3_disconnect_locked(why); return; }
         if (r == 0) return; // host output still pending; retry next poll
         serial3_lr++; serial3_div = line.div; serial3_lcr = line.lcr; serial3_host_dirty = 0;
     }
-    if (!LD(serial3_connected)) return;
+    if (serial3_epoch != epoch || !LD(serial3_connected)) return;
     if (serial3_transmit && serial3_r != serial3_w) {
         u32 count = serial3_w - serial3_r;
         if (serial3_lr != serial3_lw) {
@@ -1572,10 +1591,13 @@ static void serial3_step_locked(void) {
             for (u32 k = 0; k < count; k++) buf[k] = serial3_out[(serial3_r + k) % sizeof serial3_out];
             int tty = serial3_tty;
             pthread_mutex_unlock(&serial3_mu);
+#ifdef PC_TEST
+            if (serial3_test_hook) serial3_test_hook(2);
+#endif
             ssize_t n = write(fd, buf, count);
             int err = errno;
             pthread_mutex_lock(&serial3_mu);
-            if (!LD(serial3_connected)) return;
+            if (serial3_epoch != epoch || !LD(serial3_connected)) return;
             if (n > 0) {
                 serial3_r += (u32)n;
                 if (tty) serial3_host_dirty = 1;
@@ -1591,7 +1613,7 @@ static void serial3_step_locked(void) {
         pthread_mutex_unlock(&serial3_mu);
         int r = serial3_discard_host(fd, tty, &why);
         pthread_mutex_lock(&serial3_mu);
-        if (!LD(serial3_connected)) return;
+        if (serial3_epoch != epoch || !LD(serial3_connected)) return;
         if (r < 0) { serial3_disconnect_locked(why); return; }
         if (serial3_loopback) return; // loopback isolates the receiver from host input
     }
@@ -1601,6 +1623,7 @@ static void serial3_step_locked(void) {
         pthread_mutex_unlock(&serial3_mu);
         int unsupported = serial3_modem_host(fd, bits);
         pthread_mutex_lock(&serial3_mu);
+        if (serial3_epoch != epoch) return;
         if (unsupported && LD(serial3_connected)) {
             serial3_modem_warned = 1;
             fprintf(stderr, "serial COM3: host driver does not support modem control; DTR/RTS not forwarded\n");
@@ -1617,20 +1640,27 @@ static void serial3_step_locked(void) {
             u8 b[256];
             if (space > sizeof b) space = sizeof b;
             pthread_mutex_unlock(&serial3_mu);
+#ifdef PC_TEST
+            if (serial3_test_hook) serial3_test_hook(3);
+#endif
             ssize_t n = read(fd, b, space);
             int err = errno;
             pthread_mutex_lock(&serial3_mu);
-            if (!LD(serial3_connected)) return;
+            if (serial3_epoch != epoch || !LD(serial3_connected)) return;
             if (n > 0) {
-                pthread_mutex_lock(&ua_mu[2]);
-                if (u->gen == gen && !serial3_loopback) {
-                    u32 room = sizeof u->in - (u->w - LD(u->r)), put = (u32)n < room ? (u32)n : room;
-                    for (u32 k = 0; k < put; k++) u->in[(u->w + k) % sizeof u->in] = b[k];
-                    ST(u->arrival, now);
-                    __atomic_store_n(&u->w, u->w + put, __ATOMIC_RELEASE);
+                // Bytes read during a loopback switch (on, or on and off again)
+                // belong to the old stream: drop them where they are.
+                if (!serial3_loopback && !serial3_discard_pending) {
+                    pthread_mutex_lock(&ua_mu[2]);
+                    if (u->gen == gen) {
+                        u32 room = sizeof u->in - (u->w - LD(u->r)), put = (u32)n < room ? (u32)n : room;
+                        for (u32 k = 0; k < put; k++) u->in[(u->w + k) % sizeof u->in] = b[k];
+                        ST(u->arrival, now);
+                        __atomic_store_n(&u->w, u->w + put, __ATOMIC_RELEASE);
+                    }
+                    pthread_mutex_unlock(&ua_mu[2]);
+                    pc_kick();
                 }
-                pthread_mutex_unlock(&ua_mu[2]);
-                pc_kick();
             } else if (n == 0 || (n < 0 && err != EAGAIN && err != EWOULDBLOCK && err != EINTR)) {
                 serial3_disconnect_locked("input disconnected");
             }
@@ -2392,7 +2422,7 @@ void pc_power_on(void) {
         pthread_mutex_unlock(&ua_mu[i]);
     }
     pthread_mutex_lock(&serial3_mu);
-    serial3_clear_locked();
+    serial3_bump_locked(); // a reset invalidates any host call the worker is in
     serial3_loopback = 0;
     serial3_modem_bits = serial3_modem_warned = 0;
     pthread_mutex_unlock(&serial3_mu);

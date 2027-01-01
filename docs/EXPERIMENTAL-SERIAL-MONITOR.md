@@ -15,14 +15,22 @@ for the connection; the original VM and firmware are not changed by a test.
 The bidirectional mode queues at most 16 KiB, uses nonblocking I/O and
 reports disconnection rather than silently accepting a full queue. All host
 tty calls run on a dedicated worker thread, outside the VM's device lock, so
-a stalled adapter or USB driver cannot freeze the guest. Guest 16550 divisor
+a stalled adapter or USB driver cannot freeze the guest. Each host call
+checks a session counter after it returns, so a guest reset or disconnect
+while a call is in flight discards the stale result instead of corrupting the
+new session's queue. Guest 16550 divisor
 and line settings are applied to the host tty where supported.
 Changes wait behind earlier queued bytes and for the host driver to report an
 empty output queue; if the driver cannot report this, the bridge disconnects
-rather than changing settings while output may still be pending. This is not
+rather than changing settings while output may still be pending. A newer
+setting made while an earlier change is being applied is queued rather than
+overwriting the in-flight one. This is not
 an independent measurement of physical transmission timing. The initial tty
 configuration is 115200 8N1 with hardware flow control disabled. Local UART
-loopback discards host input and reapplies guest line settings on exit.
+loopback discards host input (including bytes from a read already under way)
+and reapplies guest line settings on exit.
+The serial session is recorded in the machine's pid file, so a reopened
+Essplode still skips suspend-on-quit for that machine.
 Modem control is attempted on supported host drivers; unsupported DTR/RTS
 is reported in the VM log. The supported USB callout name filter is not
 exhaustive. There is no promise of automatic hardware flow control, break,

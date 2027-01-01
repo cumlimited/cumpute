@@ -673,11 +673,21 @@ final class MachineStore {
     /// Where on the screen the main window shows this machine's picture, for the machine's own window to grow out of and go back into.
     static func pictureURL(folder: URL) -> URL { Paths.runDir.appendingPathComponent(Paths.hash(folder.path) + ".picture") }
 
-    func writePid(folder: URL, pid: Int32, owner: Int32? = getpid()) {
+    func writePid(folder: URL, pid: Int32, owner: Int32? = getpid(), serial: Bool = false) {
         try? fm.createDirectory(at: Paths.runDir, withIntermediateDirectories: true)
         var text = "\(pid)\n\(folder.path)\n\(Int(Date().timeIntervalSince1970))\n"
         if let owner { text += "\(owner)\n" }
+        if serial { text += "serial\n" }
         try? text.write(to: pidPath(folder: folder), atomically: true, encoding: .utf8)
+    }
+
+    /// Whether the run whose pid file is present was started with a serial port (COM3).
+    /// Kept with the pid file so a reopened Essplode still knows not to suspend that machine.
+    func readSerialSession(folder: URL) -> Bool {
+        guard let text = try? String(contentsOf: pidPath(folder: folder), encoding: .utf8) else { return false }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.count > 1 && String(lines[1]) != folder.path { return false }
+        return lines.dropFirst(3).contains("serial")
     }
 
     func startedAt(folder: URL) -> Date? {
@@ -2030,6 +2040,15 @@ final class MachineManager: ObservableObject {
         if reaped || !runningIDs.subtracting(ids).isEmpty { machines = store.discoverMachines() }
         let waiting = Set(machines.filter { m in ids.contains(m.id) && pid(for: m).map(LiveScreen.isInside) == true }.map(\.id))
         if waiting != inside { inside = waiting }
+        // A serial-port session outlives this app process too: the pid file remembers it so a reopened
+        // Essplode does not try to suspend that machine on quit.
+        var serial = Set<String>()
+        for m in machines where ids.contains(m.id) {
+            if processes[m.id] != nil ? serialMachineIDs.contains(m.id) : store.readSerialSession(folder: m.folder) {
+                serial.insert(m.id)
+            }
+        }
+        if serial != serialMachineIDs { serialMachineIDs = serial }
         if ids != runningIDs {
             runningIDs = ids
             copied = copied.filter { ids.contains($0.key) }
@@ -2252,7 +2271,7 @@ final class MachineManager: ObservableObject {
         _ = mutedIDs.remove(machine.id) // a fresh superfast starts unmuted
         if settings.suspended != true { try? FileManager.default.removeItem(at: folder.appendingPathComponent("last.ppm")) } // a fresh boot: the suspend picture is stale
         if settings.suspended != true { _ = disconnectedIDs.remove(machine.id) } // a fresh superfast starts connected; a resumed one keeps its cable state (net.link)
-        store.writePid(folder: folder, pid: p.processIdentifier)
+        store.writePid(folder: folder, pid: p.processIdentifier, serial: serialPort != nil)
         stopping[machine.id] = nil // left from a Restart
         refreshStates() // the window shows it now, not at the next look
         if consumedTools {
