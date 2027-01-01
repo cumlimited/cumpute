@@ -526,6 +526,22 @@ F_FN void f_setcc(CPU *c, int r) {
     c->fsw = (c->fsw & ~(FC0 | FC1 | FC2 | FC3)) | f;
 }
 F_FN void f_es(CPU *c) { c->fsw = (c->fsw & ~0x8080) | (c->fsw & ~c->fcw & 63 ? 0x8080 : 0); }
+// Waiting for a pending exception and recording the instruction's pointers are separate effects.
+enum { F_WAIT = 1, F_IP = 2, F_DP = 4 };
+F_FN int f_actions(int o, int g, int r, int mem) {
+    if (mem) {
+        if (o == 1 && (g == 4 || g == 5)) // FLDENV, FLDCW
+            return F_WAIT;
+        if (((o == 1 || o == 5) && g >= 6) || (o == 5 && g == 4)) // FNSTENV, FNSTCW, FNSAVE, FNSTSW, FRSTOR
+            return 0;
+    } else {
+        if ((o == 3 || o == 7) && g == 4) // FNCLEX, FNINIT, legacy controls, FNSTSW AX
+            return 0;
+        if (o == 1 && g == 2) // only D9 D0 is FNOP
+            return r ? 0 : F_WAIT | F_IP;
+    }
+    return F_WAIT | F_IP | F_DP;
+}
 #ifndef VM_X87
 static void f_comi(CPU *c, int r) {
     c->fsw &= ~FC1;
@@ -790,14 +806,16 @@ static void x87_trans(CPU *c, int g, int r) {
 
 static void x87(CPU *c, const Insn *i) {
     int o = i->opc & 7, g = i->reg & 7, r = i->rm & 7;
-    u64 a = i->mem ? ea(c, i) : 0;
     if (c->cr0 & 12)
         trap(c, V_NM, -1);
-    int ctl = i->mem ? (o == 1 && g >= 4) || (o == 5 && (g == 4 || g >= 6)) : (o == 3 && g == 4) || (o == 7 && g == 4) || (o == 1 && g == 2);
-    if (!ctl && c->fsw & FES && c->cr0 & 32)
+    int actions = f_actions(o, g, r, i->mem);
+    if (actions & F_WAIT && c->fsw & FES && c->cr0 & 32)
         trap(c, 16, -1);
-    if (!ctl)
-        c->fip = c->rip, c->fdp = a;
+    u64 a = i->mem ? ea(c, i) : 0;
+    if (actions & F_IP)
+        c->fip = c->rip;
+    if (actions & F_DP)
+        c->fdp = a;
     F80 v;
     if (i->mem) {
         x87_mem(c, i, o, g, a);
@@ -947,18 +965,23 @@ static void x87(CPU *c, const Insn *i) {
     }
     f_es(c);
 }
-/* FXSAVE's first 160 bytes. */
-static void f_fxsave(CPU *c, u8 *a) {
+/* The x87 fields in the first 160 bytes of FXSAVE and XSAVE. Only REX.W selects 64-bit offsets.
+ * In the other format the selector and reserved bytes are zero on save and ignored on restore. */
+static void f_fxsave(CPU *c, u8 *a, u64 ptrmask) {
+    u64 ip = c->fip & ptrmask, dp = c->fdp & ptrmask;
+    memset(a, 0, 160);
     memcpy(a, &c->fcw, 2), memcpy(a + 2, &c->fsw, 2);
     a[4] = c->ftw;
-    memcpy(a + 8, &c->fip, 8), memcpy(a + 16, &c->fdp, 8);
+    memcpy(a + 8, &ip, 8), memcpy(a + 16, &dp, 8);
     for (int k = 0; k < 8; k++)
         memcpy(a + 32 + k * 16, &ST(k), 10);
 }
-static void f_fxrstor(CPU *c, const u8 *a) {
+static void f_fxrstor(CPU *c, const u8 *a, u64 ptrmask) {
+    u64 ip, dp;
     memcpy(&c->fcw, a, 2), memcpy(&c->fsw, a + 2, 2);
     c->ftw = a[4];
-    memcpy(&c->fip, a + 8, 8), memcpy(&c->fdp, a + 16, 8);
+    memcpy(&ip, a + 8, 8), memcpy(&dp, a + 16, 8);
+    c->fip = ip & ptrmask, c->fdp = dp & ptrmask;
     for (int k = 0; k < 8; k++)
         memcpy(&ST(k), a + 32 + k * 16, 10);
 }

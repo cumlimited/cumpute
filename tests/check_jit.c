@@ -683,11 +683,13 @@ static int check_x87cw(CPU *c) {
     int bad = 0;
     static const u8 code[] = {0xd9, 0x2b, 0xd9, 0x7b, 2, 0xf4}; // fldcw [rbx]; fnstcw [rbx+2]; hlt
     static const struct { u16 cw, sw; } cases[] = {
-        {0x037f, 0x0000}, {0x003f, 0x0001}, {0x037e, 0x0020}, {0x0d00, 0x8080}, {0x0000, 0x003f}, {0xffff, 0x0001}
+        {0x037f, 0x0000}, {0x003f, 0x0001}, {0x037e, 0x0020}, {0x0d00, 0x0000}, {0x0000, 0x003f}, {0xffff, 0x0001}
     };
+    ram_write(c, 0x416000, code, sizeof code);
     for (u32 k = 0; k < sizeof cases / sizeof *cases; k++) {
-        ram_write(c, 0x400000 + 0x16000, code, sizeof code);
-        struct { u16 fcw, fsw, out; u64 fl; int halted; } ref = {0};
+        u16 cw = cases[k].cw | 0x40, sw = cases[k].sw;
+        if (sw & ~cw & 63)
+            sw |= 0x8080; // newly unmasked, but FNSTCW must still execute
         for (int pass = 0; pass < 2; pass++) {
             u8 *p = dpage(c, 4);
             p[0] = cases[k].cw, p[1] = cases[k].cw >> 8;
@@ -699,18 +701,15 @@ static int check_x87cw(CPU *c) {
             c->cr0 &= ~12ull;
             c->rip = CODE_VA + 0x16000;
             c->halted = c->nexc = c->irq = 0;
-            u64 before = c->ninterp;
+            u64 before = c->ninterp, fl = get_rflags(c);
             if (pass)
                 jit_run(c);
             else
                 while (!interp_step(c)) ;
-            if (!pass)
-                ref = (typeof(ref)){c->fcw, c->fsw, (u16)(p[2] | p[3] << 8), get_rflags(c), c->halted};
-            else if (c->fcw != ref.fcw || c->fsw != ref.fsw || (u16)(p[2] | p[3] << 8) != ref.out ||
-                     get_rflags(c) != ref.fl || c->halted != ref.halted || c->rip != CODE_VA + 0x16000 + sizeof code ||
-                     c->ninterp != before)
-                printf("x87 control word case %u mismatch: interp %x/%x/%x jit %x/%x/%x, interpreted %llu\n", k, ref.fcw, ref.fsw, ref.out,
-                       c->fcw, c->fsw, (u16)(p[2] | p[3] << 8), (unsigned long long)(c->ninterp - before)), bad++;
+            if (c->fcw != cw || c->fsw != sw || (p[2] | p[3] << 8) != cw || get_rflags(c) != fl ||
+                c->nexc || c->halted != 1 || c->rip != CODE_VA + 0x16000 + sizeof code || (pass && c->ninterp != before))
+                printf("x87 control word case %u pass %d: want %x/%x, got %x/%x out %x, interpreted %llu\n",
+                       k, pass, cw, sw, c->fcw, c->fsw, p[2] | p[3] << 8, c->ninterp - before), bad++;
         }
     }
     return bad;
@@ -784,12 +783,44 @@ static void jit_reset_user(CPU *c) { // undo a user-mode test's page tables and 
     mmu_reset(c);
 }
 
+// A separate HLT for each vector. The kernel stack ends at the same address for either CPL.
+static const u64 fp_handler = CODE_VA + 0x1f000;
+static void fp_tables(CPU *c) {
+    us = 4, hlt_user = 1;
+    tables(c);
+    mmu_reset(c);
+    u64 *g = (u64 *)dpage(c, 0), *idt = (u64 *)dpage(c, 1);
+    memset(g, 0, 4096), memset(idt, 0, 4096);
+    g[2] = 0x00af9b000000ffffull, g[3] = 0x00cf93000000ffffull;
+    g[5] = 0x00cff3000000ffffull, g[6] = 0x00affb000000ffffull;
+    for (int v = 0; v <= 16; v++) {
+        u64 h = fp_handler + v;
+        idt[2 * v] = (h & 0xffff) | 0x8e0000100000ull | (h & 0xffff0000) << 32;
+        idt[2 * v + 1] = h >> 32;
+        c->ram[0x41f000 + v] = 0xf4;
+    }
+    c->gdt = (Seg){DATA_VA, 87}, c->idt = (Seg){DATA_VA + 4096, 4095};
+    c->tr.base = DATA_VA + 0x5004;
+    *(u64 *)(dpage(c, 5) + 8) = DATA_VA + 0x8800;
+}
+static void fp_start(CPU *c, int user, u64 rip) {
+    memset(c->r, 0, sizeof c->r), memset(c->seg, 0, sizeof c->seg);
+    c->seg[1].sel = user ? 0x33 : 0x10, c->seg[2].sel = user ? 0x2b : 0x18;
+    c->cpl = user ? 3 : 0, c->mode = 8;
+    mmu_set_cpl(c);
+    c->r[RSP] = DATA_VA + (user ? 0x9800 : 0x8800);
+    memset(dpage(c, 8) + 2048 - 48, 0, 48);
+    c->cr2 = 0x12345678;
+    set_rflags(c, STATUS | IF);
+    c->rip = rip;
+    c->halted = c->nexc = c->irq = 0;
+}
+
 // Pending unmasked x87 exception before a waiting x87 instruction (#MF), plus CR0.NE=0 and non-waiting controls.
 static int check_x87mf(CPU *c) {
     enum { MP = 2, EM = 4, TS = 8, NE = 32, MF = 16 };
-    enum { WAIT = 1, CLEARED }; // FWAIT cases also run at CPL 3 and check the resulting x87 state
-    int bad = 0;
-    u64 handler = CODE_VA + 0x1f000;
+    enum { WAIT = 1, CLEARED, RESET, UNMASKED };
+    int bad = 0, count = 0;
     static const struct {
         u8 code[12];
         int len;
@@ -803,13 +834,16 @@ static int check_x87mf(CPU *c) {
         // fstp qword [rbx] with pending unmasked OE (CR0.NE=1 -> #MF at offset 0)
         {{0xdd, 0x1b, 0xf4}, 3, 0x0377, 0x8088, MP | NE, MF},
         // fldcw unmasks IE then fadd st0, st1 traps #MF at offset 2
-        {{0xd9, 0x2b, 0xd8, 0xc1, 0xf4}, 5, 0x037f, 0x0001, MP | NE, MF, 2},
+        {{0xd9, 0x2b, 0xd8, 0xc1, 0xf4}, 5, 0x037f, 0x0001, MP | NE, MF, 2, UNMASKED},
+        {{0xd9, 0x2b, 0xd9, 0xd0, 0xf4}, 5, 0x037f, 0x0001, MP | NE, MF, 2, UNMASKED}, // fldcw; fnop
         // non-waiting fnstcw [rbx+2] with pending unmasked IE must NOT trap
-        {{0xd9, 0x7b, 0x02, 0xf4}, 4, 0x037e, 0x8081, MP | NE, 0},
+        {{0xd9, 0x7b, 0x02, 0xf4}, 4, 0x037e, 0x8081, MP | NE, 0, 0, WAIT},
+        {{0xdd, 0x7b, 0x02, 0xf4}, 4, 0x037e, 0x8081, MP | NE, 0, 0, WAIT}, // fnstsw [rbx+2]
         // non-waiting fnclex clears exceptions and must NOT trap
-        {{0xdb, 0xe2, 0xf4}, 3, 0x037e, 0x8081, MP | NE, 0},
+        {{0xdb, 0xe2, 0xf4}, 3, 0x037e, 0x8081, MP | NE, 0, 0, CLEARED},
+        {{0xdb, 0xe3, 0xf4}, 3, 0x037e, 0x8081, MP | NE, 0, 0, RESET}, // fninit
         // non-waiting fnstsw ax must NOT trap
-        {{0xdf, 0xe0, 0xf4}, 3, 0x037e, 0x8081, MP | NE, 0},
+        {{0xdf, 0xe0, 0xf4}, 3, 0x037e, 0x8081, MP | NE, 0, 0, WAIT},
         // fld qword [rcx + 0x7000000] (not mapped) with pending unmasked IE: #MF, not #PF
         {{0xdd, 0x81, 0, 0, 0, 7, 0xf4}, 7, 0x037e, 0x8081, MP | NE, MF},
         // waiting fadd st0, st1 with CR0.NE=0 must NOT trap #MF
@@ -834,22 +868,7 @@ static int check_x87mf(CPU *c) {
         {{0x9b, 0xdb, 0xe2, 0xf4}, 4, 0x037b, 0x8084, MP | NE, MF, 0, WAIT}, // fwait; fnclex
         {{0xf0, 0x9b, 0xf4}, 3, 0x037b, 0x8084, MP | TS | NE, V_UD, 0, WAIT}, // lock fwait
     };
-    us = 4, hlt_user = 1;
-    tables(c);
-    mmu_reset(c);
-    u64 *g = (u64 *)dpage(c, 0), *idt = (u64 *)dpage(c, 1);
-    memset(g, 0, 4096), memset(idt, 0, 4096);
-    g[2] = 0x00af9b000000ffffull, g[3] = 0x00cf93000000ffffull;
-    g[5] = 0x00cff3000000ffffull, g[6] = 0x00affb000000ffffull;
-    for (int v = 0; v <= MF; v++) { // a different HLT for each vector
-        u64 h = handler + v;
-        idt[2 * v] = (h & 0xffff) | 0x8e0000100000ull | (h & 0xffff0000) << 32;
-        idt[2 * v + 1] = h >> 32;
-        c->ram[0x41f000 + v] = 0xf4;
-    }
-    c->gdt = (Seg){DATA_VA, 87}, c->idt = (Seg){DATA_VA + 4096, 4095};
-    c->tr.base = DATA_VA + 0x5004;
-    *(u64 *)(dpage(c, 5) + 8) = DATA_VA + 0x8800;
+    fp_tables(c);
     F80 init[8] = {{0x8000000000000000ull, 0x3fff}, {0x8000000000000000ull, 0x4000}};
     for (int j = 2; j < 8; j++)
         init[j] = (F80){0x1122334455667700ull + j, (u16)(0x3ff0 + j)};
@@ -876,22 +895,13 @@ static int check_x87mf(CPU *c) {
             if (k == 1)
                 memcpy(p, &one, 8);
             p[2] = p[3] = 0xa5;
-            memset(c->r, 0, sizeof c->r);
-            memset(c->seg, 0, sizeof c->seg);
-            c->seg[1].sel = user ? 0x33 : 0x10, c->seg[2].sel = user ? 0x2b : 0x18;
-            c->cpl = user ? 3 : 0, c->mode = 8;
-            mmu_set_cpl(c);
+            fp_start(c, user, code);
             c->cr0 = (c->cr0 & ~(u64)(MP | EM | TS | NE)) | cases[k].cr0;
             c->r[RAX] = c->cr0, c->r[RCX] = code;
             c->r[RBX] = DATA_VA + 0x4000;
-            c->r[RSP] = DATA_VA + (user ? 0x9800 : 0x8800);
-            memset(dpage(c, 8) + 2048 - 40, 0, 40);
             c->fcw = cases[k].cw, c->fsw = cases[k].sw, c->ftw = 0x03;
             c->fip = fip, c->fdp = fdp;
             memcpy(c->st, init, sizeof init);
-            set_rflags(c, STATUS | IF);
-            c->rip = code;
-            c->halted = c->nexc = c->irq = 0;
             if (pass & 1)
                 jit_run(c);
             else
@@ -902,13 +912,20 @@ static int check_x87mf(CPU *c) {
             memcpy(got.st, c->st, sizeof got.st);
             memcpy(got.frame, dpage(c, 8) + 2048 - 40, 40);
             memcpy(got.mem, p, 16);
+            int reset = cases[k].wait == RESET, unmasked = cases[k].wait == UNMASKED;
+            u16 cw = reset ? 0x37f : unmasked ? new_cw : cases[k].cw;
+            u16 sw = reset || cases[k].wait == CLEARED ? 0 : unmasked ? 0x8081 : cases[k].sw;
+            const u8 *op = cases[k].code;
+            count++;
             if (!(pass & 1))
                 ref = got;
-            else if (memcmp(&ref, &got, sizeof got) || got.nexc != !!vec || got.halted != 1 ||
-                     got.rip != (vec ? handler + vec + 1 : code + cases[k].len) ||
-                     (vec && got.frame[0] != code + cases[k].fault_off) ||
-                     (cases[k].wait && (got.fcw != cases[k].cw || got.fsw != (cases[k].wait == CLEARED ? 0 : cases[k].sw) ||
-                                        got.ftw != 3 || got.fip != fip || got.fdp != fdp || memcmp(got.st, init, sizeof init)))) {
+            if (memcmp(&ref, &got, sizeof got) || got.nexc != !!vec || got.halted != 1 || c->cr2 != 0x12345678 ||
+                got.rip != (vec ? fp_handler + vec + 1 : code + cases[k].len) ||
+                (vec && got.frame[0] != code + cases[k].fault_off) ||
+                (op[0] == 0xdf && (u16)got.r[RAX] != sw) ||
+                (!vec && op[1] == 0x7b && (p[2] | p[3] << 8) != (op[0] == 0xd9 ? cw : sw)) ||
+                (cases[k].wait && (got.fcw != cw || got.fsw != sw || got.ftw != (reset ? 0 : 3) ||
+                                   got.fip != (reset ? 0 : fip) || got.fdp != (reset ? 0 : fdp) || memcmp(got.st, init, sizeof init)))) {
                 printf("x87 case %u cpl%d mismatch: exc %llu/%llu (want vector %d) rip %llx/%llx frame_rip %llx cw/sw/tw %x/%x/%x vs %x/%x/%x\n",
                        k, user ? 3 : 0, (unsigned long long)ref.nexc, (unsigned long long)got.nexc, vec,
                        (unsigned long long)ref.rip, (unsigned long long)got.rip, (unsigned long long)got.frame[0],
@@ -917,6 +934,56 @@ static int check_x87mf(CPU *c) {
             }
         }
     }
+    // Reuse the very same block with a masked exception, a pending one, then a cleared one.
+    static const struct { const char *name; u8 op[4], len, width; } ops[] = {
+        {"fldcw", {0xd9, 0x2b, 0xf4}, 3}, {"fnop", {0xd9, 0xd0, 0xf4}, 3},
+        {"fldenv14", {0x66, 0xd9, 0x23, 0xf4}, 4, 2}, {"fldenv28", {0xd9, 0x23, 0xf4}, 3, 4}
+    };
+    static const struct { u16 cw, sw; int cr0, vec, unmapped; } states[] = {
+        {0x37f, 1, NE}, {0x37e, 0x8081, NE, MF}, {0x37e, 0, NE}, {0x37e, 0x8081, 0},
+        {0x37e, 0x8081, NE, MF, 1}, {0x37e, 0x8081, NE | TS, V_NM, 1}, {0x37e, 0x8081, NE | EM, V_NM, 1}
+    };
+    for (u32 k = 0; k < sizeof ops / sizeof *ops; k++) {
+        int w = ops[k].width, nop = ops[k].op[1] == 0xd0;
+        u64 code = CODE_VA + 0x16500 + k * 16;
+        ram_write(c, 0x416500 + k * 16, ops[k].op, ops[k].len);
+        for (int pass = 0; pass < 4; pass++)
+            for (u32 j = 0; j < sizeof states / sizeof *states; j++) {
+                int user = pass >= 2, vec = states[j].vec;
+                u8 *p = dpage(c, 4);
+                memset(p, 0, 28);
+                memcpy(p, &(u16){0x77f}, 2);
+                if (w) {
+                    memcpy(p + w, &(u16){0x2800}, 2);
+                    memcpy(p + w * 2, &(u16){0xfffc}, 2);
+                    memcpy(p + w * 3, &(u32){0x1234}, w);
+                    memcpy(p + w * 5, &(u32){0xabcd}, w);
+                }
+                fp_start(c, user, code);
+                c->cr0 = (c->cr0 & ~(u64)(EM | TS | NE)) | states[j].cr0;
+                c->r[RBX] = DATA_VA + (states[j].unmapped ? 0x10000 : 0x4000);
+                c->fcw = states[j].cw, c->fsw = states[j].sw, c->ftw = 3;
+                c->fip = fip, c->fdp = fdp;
+                memcpy(c->st, init, sizeof init);
+                u64 before = c->ninterp;
+                if (pass & 1) jit_run(c);
+                else while (!interp_step(c)) ;
+                u64 frame = *(u64 *)(dpage(c, 8) + 2048 - 40);
+                u16 sw = vec || nop ? states[j].sw : w ? 0x2800 : states[j].sw & ~0x8080;
+                int env = w && !vec;
+                if (c->nexc != !!vec || c->halted != 1 || c->cr2 != 0x12345678 ||
+                    c->rip != (vec ? fp_handler + vec + 1 : code + ops[k].len) || (vec && frame != code) ||
+                    c->fcw != (vec || nop ? states[j].cw : 0x77f) || ((c->fsw ^ sw) & (nop && !vec ? ~0x4700 : 0xffff)) ||
+                    c->ftw != (env ? 1 : 3) || memcmp(c->st, init, sizeof init) ||
+                    c->fip != (env ? 0x1234 : nop && !vec ? code : fip) || c->fdp != (env ? 0xabcd : fdp) ||
+                    ((pass & 1) && !w && !vec && !(states[j].sw & 0x80) && c->ninterp - before != (u64)user))
+                    printf("%s %s cpl%d state %u: want vector %d, rip %llx frame %llx cr2 %llx cw/sw/tw %x/%x/%x ip/dp %llx/%llx interpreted %llu\n",
+                           pass & 1 ? "jit" : "interp", ops[k].name, user * 3, j, vec, c->rip, frame, c->cr2, c->fcw,
+                           c->fsw, c->ftw, c->fip, c->fdp, c->ninterp - before), bad++;
+                count++;
+            }
+    }
+    printf("x87 pending exceptions: %d runs, %d mismatches\n", count, bad);
     c->cr0 &= ~12ull;
     jit_reset_user(c);
     return bad;
@@ -992,7 +1059,6 @@ static int check_x87env(CPU *c) {
 // after #PF, x87 state (stack, TOP, tags, cw/sw) and RIP must match the interpreter (unchanged stack).
 static int check_x87pf(CPU *c) {
     int bad = 0;
-    u64 handler = CODE_VA + 0x1f000;
     static const struct {
         u8 code[8];
         int len;
@@ -1007,9 +1073,9 @@ static int check_x87pf(CPU *c) {
         {{0xdd, 0x1b, 0xf4}, 3, DATA_VA + 0xfffc, 1}, // fstp m64
         {{0xdb, 0x3b, 0xf4}, 3, DATA_VA + 0xfff8, 1}, // fstp m80
         {{0xdb, 0x1b, 0xf4}, 3, DATA_VA + 0xfffd, 1}, // fistp m32
-        {{0xd9, 0x2b, 0xf4}, 3, DATA_VA + 0xffff, 0}, // fldcw m16
-        {{0xd9, 0x3b, 0xf4}, 3, DATA_VA + 0xffff, 1}, // fnstcw m16
-        {{0xdd, 0x3b, 0xf4}, 3, DATA_VA + 0xffff, 1}, // fnstsw m16
+        {{0xd9, 0x2b, 0xf4}, 3, DATA_VA + 0xffff, 0, 1}, // fldcw m16
+        {{0xd9, 0x3b, 0xf4}, 3, DATA_VA + 0xffff, 1, 1}, // fnstcw m16
+        {{0xdd, 0x3b, 0xf4}, 3, DATA_VA + 0xffff, 1, 1}, // fnstsw m16
         {{0xd9, 0x23, 0xf4}, 3, DATA_VA + 0xfff9, 0, 1}, // fldenv
         {{0xd9, 0x33, 0xf4}, 3, DATA_VA + 0xfff9, 1, 1}, // fnstenv
         {{0xdd, 0x23, 0xf4}, 3, DATA_VA + 0xffc0, 0, 1}, // frstor: fault in register data
@@ -1019,20 +1085,7 @@ static int check_x87pf(CPU *c) {
         {{0x66, 0xdd, 0x23, 0xf4}, 4, DATA_VA + 0xffc0, 0, 1},
         {{0x66, 0xdd, 0x33, 0xf4}, 4, DATA_VA + 0xffc0, 1, 1},
     };
-    us = 4, hlt_user = 1;
-    tables(c);
-    u64 *pt = (u64 *)c->ram;
-    pt[1536 + 16] = 0; // unmapped
-    mmu_reset(c);
-    u64 *g = (u64 *)dpage(c, 0), *idt = (u64 *)dpage(c, 1);
-    memset(g, 0, 4096), memset(idt, 0, 4096);
-    g[2] = 0x00af9b000000ffffull, g[3] = 0x00cf93000000ffffull;
-    idt[14 * 2] = (handler & 0xffff) | 0x8e0000100000ull | (handler & 0xffff0000) << 32;
-    idt[14 * 2 + 1] = handler >> 32;
-    c->ram[0x41f000] = 0xf4;
-    c->gdt = (Seg){DATA_VA, 87}, c->idt = (Seg){DATA_VA + 4096, 4095};
-    c->tr.base = DATA_VA + 0x5004;
-    *(u64 *)(dpage(c, 5) + 8) = DATA_VA + 0x8800;
+    fp_tables(c); // page 16 is unmapped
     for (u32 k = 0; k < sizeof cases / sizeof *cases; k++) {
         u64 code = CODE_VA + 0x16400;
         ram_write(c, 0x416400, cases[k].code, cases[k].len);
@@ -1054,20 +1107,13 @@ static int check_x87pf(CPU *c) {
         for (int pass = 0; pass < 2; pass++) {
             u8 *p15 = dpage(c, 15) + 4096 - 16;
             memset(p15, 0xa5, 16);
-            memset(c->r, 0, sizeof c->r);
-            memset(c->seg, 0, sizeof c->seg);
-            c->seg[1].sel = 0x10, c->seg[2].sel = 0x18;
-            c->cpl = 0, c->mode = 8;
-            mmu_set_cpl(c);
+            fp_start(c, 0, code);
             c->cr0 &= ~12ull;
             c->r[RBX] = cases[k].addr;
-            c->r[RSP] = DATA_VA + 0x8800;
             memcpy(c->st, init_st, sizeof init_st);
             c->fcw = init_cw, c->fsw = init_sw, c->ftw = init_tw;
             c->fip = ip, c->fdp = dp;
-            set_rflags(c, STATUS | IF);
-            c->rip = code;
-            c->halted = c->nexc = c->cr2 = c->irq = 0;
+            c->cr2 = 0;
             if (pass)
                 jit_run(c);
             else
@@ -1082,7 +1128,7 @@ static int check_x87pf(CPU *c) {
                 printf("x87 #PF case %u pass %d changed ip/dp/sw: %llx/%llx/%x\n", k, pass, c->fip, c->fdp, c->fsw), bad++;
             if (!pass)
                 ref = got;
-            else if (memcmp(&ref, &got, sizeof got) || got.nexc != 1 || !got.halted ||
+            else if (memcmp(&ref, &got, sizeof got) || got.nexc != 1 || !got.halted || got.rip != fp_handler + V_PF + 1 ||
                      got.cr2 != DATA_VA + 0x10000 || got.frame[0] != (u64)cases[k].is_wr * 2 || got.frame[1] != code ||
                      got.fcw != init_cw || (got.fsw & 0x3800) != (init_sw & 0x3800) || got.ftw != init_tw ||
                      memcmp(got.st, init_st, sizeof init_st)) {
@@ -2155,8 +2201,8 @@ static int check_popf(CPU *c) { // POPFQ at CPL 3 and 0 against the interpreter:
     return bad;
 }
 typedef struct {
-    u64 r[16], fl, rip, nexc, fip, fdp, fsbase, gsbase;
-    Xmm x[16];
+    u64 r[16], fl, rip, nexc, cr2, fip, fdp, fsbase, gsbase;
+    Xmm x[16], yh[16];
     F80 st[8];
     Seg seg[6];
     u16 fcw, fsw;
@@ -2372,99 +2418,180 @@ static int check_xsave(CPU *c, u64 seed) {
     c->fip = c->fdp = 0;
     return bad;
 }
+static void fx_state(CPU *c, FxState *s, const u8 *buf, int n) {
+    memset(s, 0, sizeof *s);
+    s->fl = get_rflags(c), s->rip = c->rip, s->nexc = c->nexc, s->cr2 = c->cr2;
+    s->fip = c->fip, s->fdp = c->fdp, s->fsbase = c->fsbase, s->gsbase = c->gsbase;
+    s->fcw = c->fcw, s->fsw = c->fsw, s->ftw = c->ftw, s->mxcsr = c->mxcsr;
+    s->cpl = c->cpl, s->mode = c->mode, s->halted = c->halted;
+    memcpy(s->r, c->r, sizeof s->r), memcpy(s->seg, c->seg, sizeof s->seg);
+    memcpy(s->x, c->x, sizeof s->x), memcpy(s->yh, c->yh, sizeof s->yh), memcpy(s->st, c->st, sizeof s->st);
+    memcpy(s->frame, dpage(c, 8) + 2048 - 48, 48);
+    memcpy(s->mem, buf, n);
+}
 static int check_fxsave(CPU *c) {
-    int bad = 0;
-    us = 4, hlt_user = 1;
-    tables(c);
+    enum { TS = 8, EM = 4, SUP = 0xb100, SPLIT = 0xff00 };
+    // Nonzero mx: restore only. The second page of SPLIT is missing, even when MXCSR is invalid.
+    static const struct { int mode, at, vec, cr0, lock; u32 mx; } cases[] = {
+        {8, 0xa100}, {4, 0xa100}, {2, 0xa100},
+        {4, 0x10000 - 288}, {8, 0x10000 - 416}, // unused slots on the next, unmapped page
+        {8, 0xa100, V_NM, TS}, {8, 0xa100, V_NM, EM}, {8, 0xa108, V_NM, TS | EM},
+        {8, SPLIT, V_NM, TS}, {8, 0xa108, V_GP}, {8, SPLIT, V_PF}, {8, SUP, V_PF},
+        {8, 0xa100, V_UD, 0, 1}, {8, 0xa108, V_UD, TS, 1},
+        {8, 0xa100, 0, 0, 0, 0x1fc0}, {8, 0xa100, 0, 0, 0, 0xffff},
+        {8, 0xa100, V_GP, 0, 0, 0x11f80}, {8, 0xa100, V_GP, 0, 0, 0x80001f80},
+        {8, SPLIT, V_PF, 0, 0, 0x11f80}, {4, 0xa100, V_GP, 0, 0, 0x11f80},
+    };
+    int bad = 0, count = 0;
+    fp_tables(c);
+    ((u64 *)c->ram)[1536 + (SUP >> 12)] &= ~4ull;
     mmu_reset(c);
-    u64 *g = (u64 *)dpage(c, 0), *idt = (u64 *)dpage(c, 1);
-    g[2] = 0x00af9b000000ffffull, g[3] = 0x00cf93000000ffffull;
-    g[5] = 0x00cff3000000ffffull, g[6] = 0x00affb000000ffffull;
-    u64 handler = CODE_VA + 0x1f000;
-    for (int v = 11; v <= 14; v++) {
-        idt[2 * v] = (handler & 0xffff) | 0x8e0000100000ull | (handler & 0xffff0000) << 32;
-        idt[2 * v + 1] = handler >> 32;
-    }
-    c->ram[0x41f000] = 0xf4;
-    c->gdt = (Seg){DATA_VA, 87}, c->idt = (Seg){DATA_VA + 4096, 4095};
-    c->tr.base = DATA_VA + 0x5004;
-    *(u64 *)(dpage(c, 5) + 8) = DATA_VA + 0x8800;
-    // 0/1: FXSAVE/FXRSTOR at CPL 0; 2/3: the same at CPL 3; 4/5: misaligned; 6: user FXSAVE on a supervisor page; 7: MXCSR mismatch.
-    for (int k = 0; k < 8; k++) {
-        int op = k & 1, user = k >= 2, mis = k == 4 || k == 5, sup = k == 6, badmx = k == 7;
-        if (badmx)
-            op = 1;
-        u8 code[] = {0x0f, 0xae, (u8)(op ? 0x0b : 0x03), 0xf4};
-        u32 off = 0x19000 + k * 32;
-        ram_write(c, 0x400000 + off, code, sizeof code);
-        int page = sup ? 9 : 10;
-        u64 pa = DATA_VA + (u64)page * 4096 + (mis ? 8 : 0x100);
-        if (sup) {
-            u64 *pt = (u64 *)c->ram;
-            pt[1536 + page] &= ~4ull;
-            mmu_reset(c);
-        }
-        FxState ref = {0};
-        for (int pass = 0; pass < 2; pass++) {
-            memset(c->r, 0, sizeof c->r);
-            memset(c->seg, 0, sizeof c->seg);
-            c->seg[1].sel = user ? 0x33 : 0x10, c->seg[2].sel = user ? 0x2b : 0x18;
-            c->cpl = user ? 3 : 0, c->mode = 8;
-            c->fsbase = 0x1111222233334444ull, c->gsbase = 0x5555666677778888ull;
-            mmu_set_cpl(c);
-            c->irq = c->halted = c->nexc = 0;
-            c->rip = CODE_VA + off;
-            set_rflags(c, STATUS | IF | CF | AF);
-            c->fcw = 0x037f, c->fsw = (k & 7) << 11 | 0x100;
-            c->ftw = (u8)(k * 37 + 11), c->fip = 0x123456789abcdef0ull + k, c->fdp = 0xfedcba9876543210ull ^ k;
-            c->mxcsr = 0x1f80;
-            for (int j = 0; j < 16; j++) {
-                c->x[j].q[0] = 0x0123456789abcdefull * (j + 1) + k;
-                c->x[j].q[1] = 0xfedcba9876543210ull * (j + 1) ^ (u64)k << 40;
-            }
-            for (int j = 0; j < 8; j++) {
-                c->st[j].m = 0x4000800000000000ull + j * 0x101010101010101ull + k;
-                c->st[j].se = (u16)(j * 0x1111 + k);
-            }
-            u8 *buf = dpage(c, page) + (mis ? 8 : 0x100);
-            if (op) {
-                memset(buf, 0x5a, 512);
-                for (int j = 0; j < 512; j++)
-                    buf[j] = (u8)(j * 73 + k * 19 + 5);
-                u64 mx = badmx ? 0x1fc0 : c->mxcsr;
-                memcpy(buf + 24, &(u64){mx | 0xffffull << 32}, 8);
-            } else
-                memset(buf, 0x5a, 512);
-            c->r[RBX] = pa;
-            u64 before = c->ninterp;
-            if (pass)
-                jit_run(c);
-            else
-                while (!interp_step(c)) ;
-            FxState o = {.fl = get_rflags(c), .rip = c->rip, .nexc = c->nexc, .fip = c->fip, .fdp = c->fdp,
-                         .fsbase = c->fsbase, .gsbase = c->gsbase, .fcw = c->fcw, .fsw = c->fsw, .ftw = c->ftw,
-                         .mxcsr = c->mxcsr, .cpl = c->cpl, .mode = c->mode, .halted = c->halted};
-            memcpy(o.r, c->r, sizeof o.r);
-            memcpy(o.x, c->x, sizeof o.x), memcpy(o.st, c->st, sizeof o.st), memcpy(o.seg, c->seg, sizeof o.seg);
-            memcpy(o.frame, dpage(c, 8) + 2048 - 48, 48);
-            memcpy(o.mem, buf, 512);
-            for (int j = 416; j < 512 && !op; j++)
-                if (buf[j] != 0x5a) {
-                    printf("fxsave case %d pass %d wrote byte %d, which a processor leaves alone\n", k, pass, j), bad++;
-                    break;
+    for (u32 k = 0; k < sizeof cases / sizeof *cases; k++) {
+        int mode = cases[k].mode, at = cases[k].at, vec = cases[k].vec;
+        int n = at > 0xfe00 ? 0x10000 - at : 512, nx = mode == 8 ? 256 : 128;
+        u8 *buf = dpage(c, at >> 12) + (at & 4095);
+        u32 mx = cases[k].mx ? cases[k].mx : 0x1f80;
+        for (int op = !!cases[k].mx; op <= 1; op++) {
+            u8 code[] = {0xf0, 0x0f, 0xae, op << 3 | (mode == 2 ? 7 : 3), 0xf4}; // [bx] or [e/rbx]
+            int skip = !cases[k].lock, len = sizeof code - skip, off = 0x19000 + k * 32 + op * 16;
+            u64 rip = mode == 8 ? CODE_VA + off : mode == 4 ? CODE32 + off : off & 0xffff;
+            ram_write(c, 0x400000 + off, code + skip, len);
+            FxState in, ref, got;
+            for (int pass = (at == SUP || mode != 8) ? 2 : 0; pass < 4; pass++) {
+                int user = pass >= 2;
+                fp_start(c, user, rip);
+                c->cr0 = (c->cr0 & ~12ull) | cases[k].cr0;
+                c->fsbase = 0x1111222233334444ull, c->gsbase = 0x5555666677778888ull;
+                if (mode != 8) {
+                    c->mode = mode;
+                    c->seg[1] = (Seg){.sel = 0x23, .attr = 0xc0fb, .limit = ~0u};
+                    c->seg[2] = c->seg[3] = (Seg){.sel = 0x2b, .attr = 0xc0f3, .limit = ~0u};
+                    c->r[RSP] = DATA32 + 0x9800;
+                    if (mode == 2) {
+                        c->seg[1].base = CODE32 + 0x10000, c->seg[1].attr = 0xfb;
+                        c->seg[3].base = DATA32;
+                    }
                 }
-            if (!pass)
-                ref = o;
-            else {
-                u64 ni = c->ninterp - before;
-                if (memcmp(&ref, &o, sizeof o))
-                    printf("fxsave case %d (op %d user %d) mismatch, rip %llx flags %llx/%llx exception %llu interpreted %llu\n",
-                           k, op, user, c->rip, ref.fl, o.fl, o.nexc, (unsigned long long)ni), bad++;
-                if (!mis && !sup && !badmx && ni != (u64)user)
-                    printf("fxsave case %d interpreted %llu times\n", k, (unsigned long long)ni), bad++;
+                c->r[RBX] = (mode == 8 ? DATA_VA : mode == 4 ? DATA32 : 0) + at;
+                c->fcw = 0x037e, c->fsw = (k & 7) << 11 | 0x8081; // FX instructions do not wait for #MF
+                c->ftw = (u8)(k * 37 + 11), c->fip = 0x123456789abcdef0ull + k, c->fdp = 0xfedcba9876543210ull ^ k;
+                c->mxcsr = 0x1f80;
+                for (int j = 0; j < 16; j++) {
+                    c->x[j].q[0] = 0x0123456789abcdefull * (j + 1) + k;
+                    c->x[j].q[1] = 0xfedcba9876543210ull * (j + 1) ^ (u64)k << 40;
+                    memset(&c->yh[j], 0x80 + j, 16);
+                }
+                for (int j = 0; j < 8; j++)
+                    c->st[j] = (F80){0x4000800000000000ull + j * 0x101010101010101ull + k, (u16)(j * 0x1111 + k)};
+                for (int j = 0; j < n; j++)
+                    buf[j] = op ? (u8)(j * 73 + k * 19 + 5) : 0x5a;
+                if (op)
+                    memcpy(buf + 24, &(u64){mx | 0xffffull << 32}, 8);
+                fx_state(c, &in, buf, n);
+                u64 before = c->ninterp;
+                if (pass & 1) jit_run(c);
+                else while (!interp_step(c)) ;
+                fx_state(c, &got, buf, n);
+                if (!(pass & 1))
+                    ref = got;
+                int err = vec == V_GP || vec == V_PF;
+                u64 pf = (user << 2) | (!op << 1) | (at == SUP);
+                u64 cr2 = vec == V_PF ? DATA_VA + (at == SUP ? SUP : 0x10000) : in.cr2;
+                int ok = !memcmp(&ref, &got, sizeof got) && got.halted == 1 && got.nexc == !!vec && got.cr2 == cr2 &&
+                         got.rip == (vec ? fp_handler + vec + 1 : rip + len) && !memcmp(in.yh, got.yh, sizeof in.yh);
+                if (vec)
+                    ok &= got.r[RSP] == DATA_VA + 0x8800 - (err ? 48 : 40) && got.frame[1] == rip &&
+                          (!err || got.frame[0] == (vec == V_PF ? pf : 0));
+                if (vec || !op)
+                    ok &= got.fcw == in.fcw && got.fsw == in.fsw && got.ftw == in.ftw && got.fip == in.fip && got.fdp == in.fdp &&
+                          got.mxcsr == in.mxcsr && !memcmp(in.st, got.st, sizeof in.st) && !memcmp(in.x, got.x, sizeof in.x);
+                if (vec || op)
+                    ok &= !memcmp(in.mem, got.mem, n);
+                else // XP x64 uses the last 96 bytes; outside 64-bit mode even the XMM8..15 slots stay untouched.
+                    ok &= !memcmp(buf + 160, in.x, nx) && !memcmp(buf + 160 + nx, in.mem + 160 + nx, n - 160 - nx) &&
+                          *(u64 *)(buf + 8) == (u32)in.fip && *(u64 *)(buf + 16) == (u32)in.fdp &&
+                          *(u32 *)(buf + 24) == in.mxcsr && *(u32 *)(buf + 28) == 0xffff;
+                if (!vec && op)
+                    ok &= got.fip == *(u32 *)(buf + 8) && got.fdp == *(u32 *)(buf + 16) &&
+                          got.mxcsr == mx && !memcmp(got.x, buf + 160, nx) &&
+                          (mode == 8 || !memcmp(got.x + 8, in.x + 8, 128));
+                if ((pass & 1) && !vec && mode == 8 && n == 512 && mx == in.mxcsr)
+                    ok &= c->ninterp - before == (u64)user; // only the CPL 3 HLT
+                if (!ok)
+                    printf("%s fx%s %u mode %d cpl%d: want vector %d, exc %llu rip %llx frame %llx/%llx cr2 %llx mxcsr %x interpreted %llu\n",
+                           pass & 1 ? "jit" : "interp", op ? "rstor" : "save", k, mode * 8, user * 3, vec, got.nexc,
+                           got.rip, got.frame[0], got.frame[1], got.cr2, got.mxcsr, c->ninterp - before), bad++;
+                count++;
             }
         }
     }
+    printf("FXSAVE/FXRSTOR modes and faults: %d runs, %d mismatches\n", count, bad);
+    jit_reset_user(c);
+    return bad;
+}
+// Test both formats through the VM helpers. A restore reads a read-only page, then MOVUPS must see
+// the restored SIMD registers immediately, before a VM exit can spill the old values over them.
+static int check_state_formats(CPU *c) {
+    static const u8 prefixes[] = {0, 0x40, 0x48};
+    static const struct { u8 g, mask, init; } ops[] = {
+        {0}, {1}, {4, 3}, {5, 3}, {6, 3}, {5, 2}, {6, 1, 1}, {5, 1, 1}
+    };
+    int bad = 0, count = 0, was = interp_avx;
+    fp_tables(c);
+    interp_avx = 1, c->cr4 |= 1 << 18, c->xcr0 = 7;
+    ((u64 *)c->ram)[1536 + 6] &= ~2ull;
+    mmu_reset(c);
+    for (u32 k = 0; k < sizeof ops / sizeof *ops; k++) {
+        int g = ops[k].g, restore = g == 1 || g == 5, init = ops[k].init, page = restore ? 6 : 7;
+        u8 *a = dpage(c, page), *out = dpage(c, 4);
+        for (u32 j = 0; j < sizeof prefixes; j++) {
+            u8 rex = prefixes[j], code[] = {rex, 0x0f, 0xae, g << 3 | 3, 0x0f, 0x11, 0x1e, 0x44, 0x0f, 0x11, 0x7e, 16, 0xf4};
+            u64 mask = rex == 0x48 ? ~0ull : 0xffffffff;
+            int off = 0x19400 + k * 64 + j * 16, len = sizeof code - !rex;
+            ram_write(c, 0x400000 + off, code + !rex, len);
+            for (int user = 0; user <= (g < 2); user++) { // direct and SVC #5; XSAVE helpers are CPL 0 only
+                u64 ip = 0x123489abcdefull, dp = 0x5678fedcba98ull, rip = CODE_VA + off;
+                fp_start(c, user, rip);
+                c->r[RBX] = DATA_VA + page * 4096, c->r[RSI] = DATA_VA + 0x4000;
+                c->r[RAX] = ops[k].mask;
+                c->fcw = 0x37f, c->fsw = c->ftw = 0, c->mxcsr = 0x1f80;
+                memset(c->st, 0, sizeof c->st);
+                c->fip = init && !restore ? 0 : ip, c->fdp = init && !restore ? 0 : dp;
+                memset(c->x, 0x11, sizeof c->x), memset(c->yh, 0x22, sizeof c->yh);
+                memset(out, 0, 32);
+                memset(a, 0xa5, 832), memset(a + 512, 0, 64);
+                a[512] = init && restore ? 0 : 3;
+                if (restore) {
+                    *(u16 *)a = 0x77f, *(u16 *)(a + 2) = 3 << 11, a[4] = 0x5a;
+                    *(u64 *)(a + 8) = dp, *(u64 *)(a + 16) = ip, *(u32 *)(a + 24) = c->mxcsr;
+                    memset(a + 208, 0x33, 16), memset(a + 400, 0xff, 16);
+                }
+                u8 image[832];
+                memcpy(image, a, sizeof image);
+                u64 before = c->ninterp;
+                jit_run(c);
+                int ok = c->halted == 1 && !c->nexc && c->rip == rip + len && c->ninterp - before == (u64)user;
+                if (restore) {
+                    int x87 = g == 1 || (ops[k].mask & 1);
+                    ok &= c->fip == (!x87 ? ip : init ? 0 : dp & mask) && c->fdp == (!x87 ? dp : init ? 0 : ip & mask) &&
+                          c->fcw == (x87 && !init ? 0x77f : 0x37f) && !memcmp(a, image, sizeof image);
+                } else if (init)
+                    ok &= a[512] == 2 && !memcmp(a, image, 512); // XSAVEOPT omits initial x87
+                else
+                    ok &= *(u64 *)(a + 8) == (ip & mask) && *(u64 *)(a + 16) == (dp & mask) &&
+                          !memcmp(a + 416, image + 416, 96) && (g == 0 || a[512] == 3);
+                for (int i = 0; i < 16; i++)
+                    ok &= out[i] == (restore && !init ? 0x33 : 0x11) && out[16 + i] == (restore && !init ? 0xff : 0x11);
+                if (!ok)
+                    printf("state /%d rex %x cpl%d mask %d init %d: ip/dp %llx/%llx image %llx/%llx bv %x xmm3/15 %x/%x interpreted %llu\n",
+                           g, rex, user * 3, ops[k].mask, init, c->fip, c->fdp, *(u64 *)(a + 8), *(u64 *)(a + 16), a[512],
+                           out[0], out[16], c->ninterp - before), bad++;
+                count++;
+            }
+        }
+    }
+    printf("FXSAVE and XSAVE formats in the VM: %d runs, %d mismatches\n", count, bad);
+    interp_avx = was;
     jit_reset_user(c);
     return bad;
 }
@@ -3663,6 +3790,7 @@ int main(int argc, char **argv) {
         bad += check_scas(c);
         bad += check_popf(c);
         bad += check_fxsave(c);
+        bad += check_state_formats(c);
         bad += check_lazy_fpu(c);
         extern int jit_check_protect(void);
         bad += jit_check_protect();
@@ -3702,6 +3830,9 @@ int main(int argc, char **argv) {
             else
                 st.fsw &= ~0x8080;
         } else {
+            // No IDT in random sequences. Start as after FNCLEX: even a masked flag could be
+            // unmasked by one random FLDCW and fault on the next. check_x87mf exercises that case.
+            st.fsw &= 0x7f00;
             for (int j = 0; j < 8; j++) {
                 st_in[j].m = st.mm[j];
                 st_in[j].se = (u16)xrnd();

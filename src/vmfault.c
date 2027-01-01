@@ -399,18 +399,21 @@ __attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm
     __asm__ volatile("dsb nshst\n tlbi vaae1, %0\n dsb nsh\n isb" ::"r"(va << 8 >> 20));
     return done;
 }
-/* FXSAVE (st) and FXRSTOR at va, with the SSE registers in c->x. 0: the host has to do it. */
-__attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm_fx(CPU *c, u64 va, u64 st) {
+/* FXSAVE (1) and FXRSTOR (0) in 64-bit code. Bit 3 selects 64-bit x87 pointers in both state helpers.
+ * The SSE registers are in c->x. Return 0 for a fault or an MXCSR change requiring the host. */
+__attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm_fx(CPU *c, u64 va, u64 desc) {
+    int st = desc & 7;
+    u64 ptrmask = desc & 8 ? ~0ull : 0xffffffff;
     Walk w;
-    if (va & 15 || (va & 4095) > 4096 - 512 || c->cr0 & 12 || !canonical(va) || x86_walk(c, va, st, c->cpl == 3, 0, &w))
+    if (va & 15 || (va & 4095) > 4096 - 416 || c->cr0 & 12 || !canonical(va) || x86_walk(c, va, st, c->cpl == 3, 0, &w))
         return 0;
-    if (w.pa + 512 > c->ramsize && w.pa - (1ull << 32) >= c->hi_size)
+    if (w.pa + 416 > c->ramsize && w.pa - (1ull << 32) >= c->hi_size)
         return 0;
     volatile u64 *a = (u64 *)RAM(w.pa), *x = (u64 *)c->x;
     if (st) {
         int top = c->fsw >> 11 & 7;
         if (vm_store(a, c->fcw | (u32)c->fsw << 16 | (u64)c->ftw << 32) < 0 ||
-            vm_store(a + 1, c->fip) < 0 || vm_store(a + 2, c->fdp) < 0 ||
+            vm_store(a + 1, c->fip & ptrmask) < 0 || vm_store(a + 2, c->fdp & ptrmask) < 0 ||
             vm_store(a + 3, c->mxcsr | 0xffffull << 32) < 0)
             return 0;
         for (int k = 0; k < 8; k++)
@@ -422,11 +425,11 @@ __attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm
                 return 0;
         return 1; // the last 96 bytes stay as they were: XP x64 keeps its kernel stack's limits there
     }
-    if ((u32)a[3] != c->mxcsr)
+    if ((u32)a[3] != c->mxcsr || c->mxcsr >> 16)
         return 0;
     u64 h = a[0];
     c->fcw = h, c->fsw = h >> 16, c->ftw = h >> 32;
-    c->fip = a[1], c->fdp = a[2];
+    c->fip = a[1] & ptrmask, c->fdp = a[2] & ptrmask;
     int top = c->fsw >> 11 & 7;
     for (int k = 0; k < 8; k++)
         c->st[(top + k) & 7].m = a[4 + k * 2], c->st[(top + k) & 7].se = a[5 + k * 2];
@@ -436,7 +439,9 @@ __attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm
 }
 /* XSAVE (op 4), XSAVEOPT (6) and XRSTOR (0) at va in 64-bit code, for the components in EDX:EAX; see xstate() in interp.c.
  * 0: the host has to do it, also for whatever faults. */
-__attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm_xs(CPU *c, u64 va, u64 op) {
+__attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm_xs(CPU *c, u64 va, u64 desc) {
+    int op = desc & 7;
+    u64 ptrmask = desc & 8 ? ~0ull : 0xffffffff;
     Walk w;
     if (c->avx_slow || va & 63 || (va & 4095) > 4096 - 832 || !canonical(va) || x86_walk(c, va, op != 0, c->cpl == 3, 0, &w))
         return 0;
@@ -454,7 +459,8 @@ __attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm
         used = (f87 || c->fcw != 0x37f || c->fsw || c->ftw || c->fip || c->fdp) | (fx || c->mxcsr != 0x1f80) << 1 | !!fy << 2;
         u64 put = op == 6 ? want & used : want;
         if (put & 1) {
-            if (vm_store(a, c->fcw | (u32)c->fsw << 16 | (u64)c->ftw << 32) < 0 || vm_store(a + 1, c->fip) < 0 || vm_store(a + 2, c->fdp) < 0)
+            if (vm_store(a, c->fcw | (u32)c->fsw << 16 | (u64)c->ftw << 32) < 0 ||
+                vm_store(a + 1, c->fip & ptrmask) < 0 || vm_store(a + 2, c->fdp & ptrmask) < 0)
                 return 0;
             for (int k = 0; k < 8; k++)
                 if (vm_store(a + 4 + k * 2, c->st[(top + k) & 7].m) < 0 || vm_store(a + 5 + k * 2, c->st[(top + k) & 7].se) < 0)
@@ -476,7 +482,7 @@ __attribute__((section("__TEXT,__vmrt,regular,pure_instructions"), used)) u64 vm
         int on = bv & 1;
         u64 h = on ? a[0] : 0x37f;
         c->fcw = h, c->fsw = h >> 16, c->ftw = h >> 32;
-        c->fip = on ? a[1] : 0, c->fdp = on ? a[2] : 0;
+        c->fip = on ? a[1] & ptrmask : 0, c->fdp = on ? a[2] & ptrmask : 0;
         top = c->fsw >> 11 & 7;
         for (int k = 0; k < 8; k++)
             c->st[(top + k) & 7].m = on ? a[4 + k * 2] : 0, c->st[(top + k) & 7].se = on ? a[5 + k * 2] : 0;

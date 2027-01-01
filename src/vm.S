@@ -532,11 +532,11 @@ _vm_popf3:
 1:      mov x17, #1
         ret
 
-.macro STATE f // the state at x16 with f: x17 is 0 to load it, else to store it. For CPL 0 or 3. x17: 0 if the host has to do it.
+.macro STATE f // x16: address. x17: operation in bits 2:0 (0 loads), REX.W in bit 3. Returns x17 = 0 for host fallback.
         mrs x20, nzcv
         mov x21, x30
         mov x22, sp
-        mov x23, x17
+        and x23, x17, #7                 // reload SIMD after a restore in either format
         SAVE_GPR
         SAVE_SIMD
         ldr x18, [sp, #STACKVA]

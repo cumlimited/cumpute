@@ -18,9 +18,8 @@ X87Ret vm_x87_c(CPU *c, u64 val, u64 desc, u64 rip, u64 ea) {
     if (c->cr0 & 12)
         return (X87Ret){0, 0};
     int o = desc & 7, g = desc >> 3 & 7, r = desc >> 6 & 7, mem = desc >> 9 & 1;
-    int ctl = mem ? (o == 1 && g >= 4) || (o == 5 && (g == 4 || g >= 6))
-                  : (o == 3 && g == 4) || (o == 7 && g == 4) || (o == 1 && g == 2);
-    if (!ctl && (c->fsw & FES))
+    int actions = f_actions(o, g, r, mem);
+    if (actions & F_WAIT && c->fsw & FES)
         return (X87Ret){0, 0};
 
     if (mem) {
@@ -83,8 +82,10 @@ X87Ret vm_x87_c(CPU *c, u64 val, u64 desc, u64 rip, u64 ea) {
         return (X87Ret){out, st};
     }
 
-    if (!ctl)
-        c->fip = rip, c->fdp = 0;
+    if (actions & F_IP)
+        c->fip = rip;
+    if (actions & F_DP)
+        c->fdp = 0;
 
     switch (o) {
     case 0:

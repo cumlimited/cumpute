@@ -75,10 +75,12 @@ static int run(const void *b, int n) { // the exception's vector, or -1
     return c->nexc ? (int)(c->rip - CODE - 0x100) / 16 : -1;
 }
 enum { SAVE = 4, RSTOR, OPT };
-static int xs(int g, u32 mask) { // at RBX
+static int state_op(int rex, int g, u32 mask) { // at RBX
+    u8 op[] = {rex, 0x0f, 0xae, g << 3 | 3};
     c->r[RAX] = mask, c->r[RDX] = 0;
-    return run((u8[]){0x48, 0x0f, 0xae, g << 3 | 3}, 4);
+    return run(op + !rex, 4 - !rex);
 }
+static int xs(int g, u32 mask) { return state_op(0x48, g, mask); }
 static int xsetbv(u64 v) { return c->r[RAX] = (u32)v, c->r[RDX] = v >> 32, c->r[RCX] = 0, run((u8[]){0x0f, 1, 0xd1}, 3); }
 static int xgetbv(u32 i) { return c->r[RCX] = i, run((u8[]){0x0f, 1, 0xd0}, 3); }
 static void cpuid(u32 l, u32 sub) { c->r[RAX] = l, c->r[RCX] = sub, run((u8[]){0x0f, 0xa2}, 2); }
@@ -97,7 +99,41 @@ static void same(const char *name, int want, int g, u32 mask) { // a fault that 
     was = *c;
     int v = xs(g, mask);
     if (v != want) printf("FAIL XSAVE %s: vector %d\n", name, v), bad++;
-    T(name, !memcmp(was.x, c->x, 256) && !memcmp(was.yh, c->yh, 256) && !memcmp(was.st, c->st, sizeof was.st) && was.mxcsr == c->mxcsr && was.fcw == c->fcw && was.ftw == c->ftw);
+    T(name, !memcmp(was.x, c->x, 256) && !memcmp(was.yh, c->yh, 256) && !memcmp(was.st, c->st, sizeof was.st) &&
+      was.mxcsr == c->mxcsr && was.fcw == c->fcw && was.fsw == c->fsw && was.ftw == c->ftw && was.fip == c->fip && was.fdp == c->fdp);
+}
+// The Rosetta digest omits these fields. Check saves and restores separately, including nonzero selector bytes.
+static void pointers(void) {
+    static const u8 prefixes[] = {0, 0x40, 0x48}, stores[] = {0, SAVE, OPT};
+    u64 ip = 0x123489abcdefull, dp = 0x5678fedcba98ull;
+    u8 *a = data + 0x4000, fx[160];
+    c->r[RBX] = DATA + 0x4000;
+    for (int j = 0; j < 3; j++) {
+        int rex = prefixes[j];
+        u64 mask = rex == 0x48 ? ~0ull : 0xffffffff;
+        for (int k = 0; k < 3; k++) {
+            int g = stores[k];
+            memset(a, 0xa5, 512), memset(a + 512, 0, 64);
+            c->fcw = 0x37f, c->fsw = 5 << 11, c->ftw = 0x5a, c->fip = ip, c->fdp = dp;
+            if (state_op(rex, g, 1) != -1 || *(u64 *)(a + 8) != (ip & mask) || *(u64 *)(a + 16) != (dp & mask) ||
+                (g && (a[512] != 1 || memcmp(a, fx, 24) || memcmp(a + 32, fx + 32, 128))))
+                printf("FAIL XSAVE /%d rex %x saved ip/dp %llx/%llx\n", g, rex, *(u64 *)(a + 8), *(u64 *)(a + 16)), bad++;
+            if (!g)
+                memcpy(fx, a, sizeof fx);
+        }
+        *(u64 *)(a + 8) = ip, *(u64 *)(a + 16) = dp, *(u32 *)(a + 24) = 0x1f80, a[512] = 1;
+        for (int g = 1; g <= RSTOR; g += 4) {
+            c->fip = c->fdp = ~0ull;
+            if (state_op(rex, g, 1) != -1 || c->fip != (ip & mask) || c->fdp != (dp & mask))
+                printf("FAIL XSAVE /%d rex %x restored ip/dp %llx/%llx\n", g, rex, c->fip, c->fdp), bad++;
+        }
+        c->fip = dp, c->fdp = ip;
+        T("XRSTOR without x87 keeps pointers", state_op(rex, RSTOR, 2) == -1 && c->fip == dp && c->fdp == ip);
+        a[512] = 0;
+        T("XRSTOR initializes pointers", state_op(rex, RSTOR, 1) == -1 && !c->fip && !c->fdp);
+        memset(a, 0xcc, 160), memset(fx, 0xcc, sizeof fx), a[512] = 7;
+        T("XSAVEOPT omits initial x87", state_op(rex, OPT, 1) == -1 && a[512] == 6 && !memcmp(a, fx, sizeof fx));
+    }
 }
 static void rules(void) {
     u8 *a = data + 0x4000, was[832];
@@ -225,9 +261,13 @@ static void mode32(void) {
     c->r[RBX] = 0x80004000, c->mode = 4, c->seg[1].attr = 0xc09b;
     c->seg[1].limit = c->seg[2].limit = c->seg[3].limit = ~0u, c->seg[3].attr = 0xc093;
 #define R32(...) (memset(code, 0x90, 16), memcpy(code, (u8[]){__VA_ARGS__}, sizeof(u8[]){__VA_ARGS__}), c->rip = 0x90000000, c->nexc = 0, c->r[RAX] = 7, c->r[RDX] = 0, interp_step(c), !c->nexc)
+    c->fip = 0x123489abcdefull, c->fdp = 0x5678fedcba98ull;
     T("32-bit XSAVE", R32(0x0f, 0xae, 0x23) && a[160 + 127] == 8 && a[160 + 128] == 0xcc && a[576 + 127] == 0x48 && a[576 + 128] == 0xcc);
+    T("32-bit XSAVE pointers", *(u64 *)(a + 8) == 0x89abcdef && *(u64 *)(a + 16) == 0xfedcba98);
+    *(u32 *)(a + 12) = *(u32 *)(a + 20) = 0xa5a5abcd;
     memset(c->x, 0, 128), memset(c->yh, 0, 128);
     T("32-bit XRSTOR", R32(0x0f, 0xae, 0x2b) && !memcmp(x, c->x, 256) && !memcmp(y, c->yh, 256));
+    T("32-bit XRSTOR pointers", c->fip == 0x89abcdef && c->fdp == 0xfedcba98);
     T("32-bit VZEROUPPER", R32(0xc5, 0xf8, 0x77) && !c->yh[7].q[0] && !memcmp(y + 8, c->yh + 8, 128) && !memcmp(x, c->x, 256));
     T("32-bit VZEROALL", R32(0xc5, 0xfc, 0x77) && !c->x[7].q[0] && !memcmp(x + 8, c->x + 8, 128));
 }
@@ -262,6 +302,7 @@ int main(void) {
     if (h != ROSETTA) printf("FAIL XSAVE: digest 0x%llxull, not Rosetta's\n", h), bad++;
     rules();
     c->mode = 8;
+    pointers();
     mode32();
     printf("XSAVE: %d random cases against Rosetta's recorded digest, and the rules: %d failures\n", CASES, bad);
     return bad != 0;

@@ -13,7 +13,7 @@ __asm__(".text\n"
         ".macro STUB v, e\n .p2align 4\n .if \\e == 0\n push $0\n .endif\n push $\\v\n jmp common\n .endm\n"
         ".p2align 4\n_stubs:\n"
         " STUB 0,0\n STUB 1,0\n STUB 2,0\n STUB 3,0\n STUB 4,0\n STUB 5,0\n STUB 6,0\n STUB 7,0\n STUB 8,1\n STUB 9,0\n STUB 10,1\n STUB 11,1\n STUB 12,1\n STUB 13,1\n STUB 14,1\n STUB 15,0\n"
-        " .p2align 4\n"
+        " STUB 16,0\n .p2align 4\n"
         "common: push %rax\n push %rcx\n push %rdx\n push %rbx\n push %rbp\n push %rsi\n push %rdi\n push %r8\n push %r9\n push %r10\n push %r11\n push %r12\n push %r13\n push %r14\n push %r15\n"
         " mov %rsp,%rdi\n mov %rsp,%rbx\n and $-16,%rsp\n call _trap\n mov %rbx,%rsp\n"
         " pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %r11\n pop %r10\n pop %r9\n pop %r8\n pop %rdi\n pop %rsi\n pop %rbp\n pop %rbx\n pop %rdx\n pop %rcx\n pop %rax\n add $16,%rsp\n iretq\n"
@@ -68,6 +68,56 @@ static void result(const char *name, int ok, u64 v) {
     puts_(ok ? "ok   " : "FAIL "), puts_(name), puts_("  "), hex(v), putch('\n');
     ntest++, nfail += !ok;
 }
+static void pending_ie(void) {
+    // Divide zero by zero while masked, then unmask IE. The next waiting instruction must fault.
+    u16 cw = 0x37e;
+    __asm__ volatile("fninit\n fldz\n fldz\n fdivp\n fldcw %0" ::"m"(cw) : "st", "st(1)");
+}
+static void check_fp(u8 *in, u8 *out, u64 cr0) {
+    u32 env[7] = {0x37f, 0, 0xffff};
+    int before = last.n;
+    pending_ie();
+    u64 cw = EXPECT("fldcw (%1)", "r"(env));
+    pending_ie();
+    u64 load = EXPECT("fldenv (%1)", "r"(env));
+    pending_ie();
+    u64 nop = EXPECT("fnop", "i"(0));
+    u64 wait = EXPECT("fwait", "i"(0));
+    skip_to = 0;
+    __asm__ volatile("fnclex\n fwait\n fninit");
+    result("pending #MF on FLDCW, FLDENV, FNOP, FWAIT", cw == 16 && load == 16 && nop == 16 && wait == 16 && last.n == before + 4,
+           cw << 24 | load << 16 | nop << 8 | wait);
+
+    for (int bit = 4; bit <= 8; bit *= 2) {
+        __asm__ volatile("mov %0,%%cr0" ::"r"(cr0 | bit) : "memory");
+        u64 save = EXPECT("fxsave (%1)", "r"(out));
+        u64 restore = EXPECT("fxrstor (%1)", "r"(in));
+        __asm__ volatile("mov %0,%%cr0" ::"r"(cr0) : "memory");
+        skip_to = 0;
+        result(bit == 4 ? "FXSAVE, FXRSTOR with EM" : "FXSAVE, FXRSTOR with TS", save == 7 && restore == 7, save << 8 | restore);
+    }
+
+    // A bad MXCSR must not load even the earlier fields in the image.
+    *(u32 *)(in + 24) = 0x11f80;
+    __asm__ volatile("fninit\n fld1\n pxor %%xmm3,%%xmm3" ::: "st", "xmm3");
+    u64 v = EXPECT("fxrstor (%1)", "r"(in));
+    skip_to = 0;
+    __asm__ volatile("fxsave (%0)\n fninit" ::"r"(out) : "memory");
+    result("FXRSTOR reserved MXCSR bit", v == 13 && !last.err && out[4] == 0x80 && (*(u16 *)(out + 2) >> 11 & 7) == 7 &&
+           *(u32 *)(out + 24) == 0x1f80 && !*(u64 *)(out + 208), v);
+
+    u64 ip = 0x123489abcdefull, dp = 0x5678fedcba98ull;
+    *(u32 *)(in + 24) = 0x1f80, *(u64 *)(in + 8) = ip, *(u64 *)(in + 16) = dp;
+    memset(out, 0x5a, 1024);
+    __asm__ volatile("fxrstor64 (%0)\n movups %%xmm3,992(%1)\n fxsave64 (%1)\n"
+                     "fxsave 512(%1)\n fxrstor 512(%1)\n fxsave64 512(%1)\n fninit"
+                     ::"r"(in), "r"(out) : "memory", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+                     "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    int good = *(u64 *)(out + 8) == ip && *(u64 *)(out + 16) == dp && *(u64 *)(out + 520) == (u32)ip &&
+               *(u64 *)(out + 528) == (u32)dp && *(u64 *)(out + 992) == *(u64 *)(in + 208);
+    for (int i = 416; i < 512; i++) good &= out[i] == 0x5a;
+    result("FX pointer widths, SIMD reload and tail", good, *(u64 *)(out + 520));
+}
 #define VA 0x8000000000ull
 #define HVA 0xffffffff90000000ull
 static int demand_n;
@@ -113,7 +163,7 @@ void kmain(void) {
     tss.iomap = sizeof tss;
     ptr.l = sizeof gdt - 1, ptr.b = (u64)gdt;
     __asm__ volatile("lgdt %0\n push $8\n lea 1f(%%rip),%%rax\n push %%rax\n lretq\n1: mov $16,%%eax\n mov %%eax,%%ss\n mov %%eax,%%ds\n mov %%eax,%%es\n mov $0x30,%%eax\n ltr %%ax" ::"m"(ptr) : "rax");
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i <= 16; i++) {
         u64 a = (u64)stubs + i * 16;
         idt[i].o0 = a, idt[i].o1 = a >> 16, idt[i].o2 = a >> 32, idt[i].sel = 8, idt[i].type = i == 3 ? 0xee : 0x8e;
     }
@@ -446,6 +496,7 @@ void kmain(void) {
                        fb[4] == 0x5a && (sw >> 11 & 7) == 4 && !(sw & 0x41); // no stack fault or invalid operation
             result("FXSAVE, FXRSTOR", good && EXPECT("fxsave 8(%1)", "r"(fb)) == 13, t);
             __asm__ volatile("fninit");
+            check_fp(fa, fb, c0);
         }
         bad = 0;
         for (u64 i = 0; i < 64; i++) {

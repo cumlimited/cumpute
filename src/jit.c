@@ -2792,6 +2792,15 @@ static void x87_st_ptr(int d, int idx) {
     addsub_i(1, 0, 0, T4, SPR, offsetof(CPU, st), 0);
     addsub(1, 0, 0, d, T4, d, LSL, 1);
 }
+// The interpreter resolves #NM and pending #MF before any operand access. Keep the old FSW in T1.
+static void x87_wait_check(void) {
+    env_ls(1, 1, T1, offsetof(CPU, fsw));
+    env_ls(2, 1, T2, offsetof(CPU, cr0));
+    logic_i(0, 0, T3, T1, bitmask(0x80, 0));
+    logic_i(0, 0, T2, T2, bitmask(12, 0));
+    logic(0, 1, 0, T2, T2, T3, LSL, 0);
+    slow_if(0, 1, T2);
+}
 static void x87_ts_check(void) {
     env_ls(2, 1, T0, offsetof(CPU, cr0));
     logic_i(0, 0, T0, T0, bitmask(12, 0));
@@ -2803,13 +2812,12 @@ static void x87_op(void) {
     u64 rip = next_va - I->len;
     u32 desc = (u32)(o | g << 3 | r << 6 | (I->mem ? 1 << 9 : 0));
     if (I->mem && o == 1 && (g == 5 || g == 7)) {
-        x87_ts_check();
         ea(1);
         if (g == 5) { // FLDCW
+            x87_wait_check();
             mem_ls(1, 1, 0, T0);
             logic_i(0, 1, T0, T0, bitmask(0x40, 0));
             env_ls(1, 0, T0, offsetof(CPU, fcw));
-            env_ls(1, 1, T1, offsetof(CPU, fsw));
             logic(0, 0, 1, T2, T1, T0, LSL, 0); // fsw & ~fcw
             logic_i(0, 0, T2, T2, bitmask(63, 0));
             addsub(0, 1, 0, T3, ZR, T2, LSL, 0);
@@ -2823,9 +2831,18 @@ static void x87_op(void) {
             logic(0, 1, 0, T1, T1, T3, LSL, 0);
             env_ls(1, 0, T1, offsetof(CPU, fsw));
         } else { // FNSTCW
+            x87_ts_check();
             env_ls(1, 1, T0, offsetof(CPU, fcw));
             mem_ls(1, 0, 0, T0);
         }
+        return;
+    }
+    if (!I->mem && o == 1 && g == 2 && !r) { // FNOP
+        x87_wait_check();
+        logic_i(0, 0, T1, T1, bitmask(~0x200u, 0)); // C1 as in the interpreter
+        env_ls(1, 0, T1, offsetof(CPU, fsw));
+        guest_va(1, 16, rip);
+        env_ls(3, 0, 16, offsetof(CPU, fip));
         return;
     }
     if (I->mem && o == 5 && g == 7) { // FNSTSW m16
@@ -2846,12 +2863,7 @@ static void x87_op(void) {
         int is_store = (o & 1) && g != 0 && !(o == 7 && g == 5);
         int lg = (o == 0 || o == 1 || o == 2 || o == 3) ? 2 : (o == 4 || o == 5 || (o == 7 && g >= 5)) ? 3 : 1;
         if (!is_store) {
-            env_ls(1, 1, T1, offsetof(CPU, fsw)); // #NM and #MF come before the load's faults
-            env_ls(2, 1, T2, offsetof(CPU, cr0));
-            logic_i(0, 0, T1, T1, bitmask(0x80, 0));
-            logic_i(0, 0, T2, T2, bitmask(12, 0));
-            logic(0, 1, 0, T1, T1, T2, LSL, 0);
-            slow_if(0, 1, T1);
+            x87_wait_check();
             ls_imm(lg, 1, 0, 16, T0, 0); // load before any x87 state changes
             if (!x87_plain() && (o == 1 || o == 5) && g == 0) { // inline fast path: FLD m32 / m64 normal
                 int m64 = o == 5;
@@ -3426,12 +3438,7 @@ static void one_sys(int k, int n) {
     switch (I->opc) {
     case 0xd7: xlat(); break;
     case 0x9b: // FWAIT: the interpreter raises #NM, or #MF for a pending exception
-        env_ls(1, 1, T1, offsetof(CPU, fsw));
-        env_ls(2, 1, T2, offsetof(CPU, cr0));
-        logic_i(0, 0, T1, T1, bitmask(0x80, 0));
-        logic_i(0, 0, T2, T2, bitmask(12, 0));
-        logic(0, 1, 0, T1, T1, T2, LSL, 0);
-        slow_if(0, 1, T1);
+        x87_wait_check();
         break;
     case 0xfa:
         env_ls(2, 1, 17, offsetof(CPU, sfl));
@@ -3451,20 +3458,22 @@ static void one_sys(int k, int n) {
         env_ls(2, 0, 17, offsetof(CPU, sfl));
         break;
     case 0x1ae: {
-        if ((I->reg & 7) == 2 || (I->reg & 7) == 3) {
+        int g = I->reg & 7;
+        if (g == 2 || g == 3) {
             mxcsr_op();
             break;
         }
+        int fmt = tmode == 8 ? I->rex & 8 : 0; // bit 3 of the state operation selects 64-bit FIP/FDP
         int ar = ea_reg();
         movr(1, 16, ar);
-        if ((I->reg & 7) >= 4) { // XSAVE, XRSTOR, XSAVEOPT
-            movi(17, (I->reg & 7) == 5 ? 0 : I->reg & 7);
+        if (g >= 4) { // XSAVE, XRSTOR, XSAVEOPT
+            movi(17, fmt | (g == 5 ? 0 : g));
             b_rt(vm_xss, 1);
             slow_if(1, 0, 17);
             yzero = 0;
             break;
         }
-        movi(17, !(I->reg & 7));
+        movi(17, fmt | !g); // FXSAVE, FXRSTOR
         if (tcpl)
             e(0xd40000a1u); // svc #5
         else
