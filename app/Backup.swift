@@ -155,6 +155,86 @@ enum VMBackup {
         return removed
     }
 
+    /// Returns false when the destination volume does not support hole punching.
+    private static func punch(_ fd: Int32, from start: Int64, to end: Int64) throws -> Bool {
+        guard end > start else { return true }
+        var hole = fpunchhole()
+        hole.fp_flags = 0
+        hole.reserved = 0
+        hole.fp_offset = off_t(start)
+        hole.fp_length = off_t(end - start)
+        if fcntl(fd, F_PUNCHHOLE, &hole) == 0 { return true }
+        let error = errno
+        if error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS || error == EINVAL { return false }
+        throw fail("Cannot reclaim free space in restored disk: \(String(cString: strerror(error)))")
+    }
+
+    /// tar extraction can materialise small holes in a sparse disk as allocated
+    /// zero blocks. Punch whole 4 KiB zero runs out again; reading a punched
+    /// range still returns the same zeros.
+    private static func trimZeros(in url: URL, job: Job? = nil) throws {
+        let fd = open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw fail("Cannot open restored disk for trimming.") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size > 0 else {
+            throw fail("Restored disk is not a regular file.")
+        }
+        let block = 4096, chunkSize = 4 * 1024 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        let zeros = UnsafeMutablePointer<UInt8>.allocate(capacity: block)
+        zeros.initialize(repeating: 0, count: block)
+        defer {
+            buffer.deallocate()
+            zeros.deinitialize(count: block)
+            zeros.deallocate()
+        }
+        let size = info.st_size
+        var offset: Int64 = 0, runStart: Int64 = -1, runEnd: Int64 = -1
+        var supported = true
+        while offset < size && supported {
+            if let job { try job.check() }
+            let want = Int(min(Int64(chunkSize), size - offset))
+            var got = 0
+            while got < want {
+                let n = pread(fd, buffer.advanced(by: got), want - got, offset + Int64(got))
+                if n > 0 { got += n }
+                else if n == 0 { break }
+                else if errno == EINTR { continue }
+                else { throw fail("Cannot read restored disk: \(String(cString: strerror(errno)))") }
+            }
+            if got == 0 { break }
+            let blocks = got / block
+            for i in 0..<blocks {
+                let position = offset + Int64(i * block)
+                if memcmp(buffer.advanced(by: i * block), zeros, block) == 0 {
+                    if runStart < 0 { runStart = position }
+                    runEnd = position + Int64(block)
+                } else if runStart >= 0 {
+                    if try !punch(fd, from: runStart, to: runEnd) { supported = false; break }
+                    runStart = -1
+                }
+            }
+            offset += Int64(got)
+        }
+        if supported && runStart >= 0 {
+            _ = try punch(fd, from: runStart, to: runEnd)
+        }
+    }
+
+    /// Extraction needs room for the disks at their full logical size until
+    /// their zero runs are trimmed again.
+    private static func requireFreeSpace(_ needed: UInt64, in directory: URL) throws {
+        var fs = statfs()
+        guard statfs(directory.path, &fs) == 0, fs.f_bsize > 0 else {
+            throw fail("Cannot check free space for the import: \(String(cString: strerror(errno)))")
+        }
+        let available = UInt64(fs.f_bavail) * UInt64(fs.f_bsize)
+        guard needed <= available else {
+            throw fail("Not enough free space to import this backup. Extracting its disks needs about \(diskSizeText(needed)), but only \(diskSizeText(available)) is available. Free up space and try again.")
+        }
+    }
+
     private static func regularFile(_ url: URL, max: Int64? = nil) throws -> stat {
         var st = stat()
         guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
@@ -461,11 +541,22 @@ enum VMBackup {
         guard names.count == listed.count, listed.isSubset(of: members), listed.contains("machine.json"), listed.contains("disk.img") else {
             throw fail("Unexpected files in VM backup.")
         }
-        let details = try tar(["-tvf", "-"], input: input, job: job).split(separator: "\n")
-        guard details.count == names.count, details.allSatisfy({ $0.first == "-" }) else {
+        let details = try tar(["--numeric-owner", "-tvf", "-"], input: input, job: job).split(separator: "\n")
+        guard details.count == names.count else {
             throw fail("VM backup must contain only regular files.")
         }
+        var requiredSpace: UInt64 = 0
+        for line in details {
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard line.first == "-", fields.count >= 5, let size = UInt64(fields[4]) else {
+                throw fail("VM backup must contain only regular files.")
+            }
+            let (total, overflow) = requiredSpace.addingReportingOverflow(size)
+            guard !overflow else { throw fail("VM backup is too large to import.") }
+            requiredSpace = total
+        }
         try fm.createDirectory(at: library, withIntermediateDirectories: true)
+        try requireFreeSpace(requiredSpace, in: library)
         let stage = try Stage(in: library)
         defer { stage.remove() }
         try probePublication(in: stage.url, directory: true)
@@ -490,6 +581,9 @@ enum VMBackup {
         }
         // Detect a changing backup even if the filesystem ignores our advisory lock.
         try verify(input, job: job)
+        for name in ["disk.img", "disk2.img", "disk3.img"] where listed.contains(name) {
+            try trimZeros(in: stage.url.appendingPathComponent(name), job: job)
+        }
         var name = (settings.name ?? "Imported VM").trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty || name.hasPrefix(".") || name.contains("/") || name.contains(":") || name.utf8.count > 180 || name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) { name = "Imported VM" }
         var imported = portable(settings, extra2: listed.contains("disk2.img"), extra3: listed.contains("disk3.img"))

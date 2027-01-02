@@ -43,6 +43,13 @@ let original = try Data(contentsOf: machine.appendingPathComponent("machine.json
 func rejects(_ name: String, _ body: () throws -> Void) {
     do { try body(); fatalError("accepted " + name) } catch { print("rejected " + name) }
 }
+func rejectsWith(_ name: String, _ text: String, _ body: () throws -> Void) {
+    do { try body(); fatalError("accepted " + name) }
+    catch {
+        precondition(error.localizedDescription.contains(text), "unexpected \(name) error: \(error.localizedDescription)")
+        print("rejected " + name)
+    }
+}
 try store.exportBackup(folder: machine, to: archive)
 let bytes = try fm.attributesOfItem(atPath: archive.path)[.size] as! NSNumber
 precondition(bytes.int64Value < 2*1024*1024, "archive not sparse")
@@ -208,6 +215,75 @@ rejects("locked VM") { try store.exportBackup(folder: machine, to: base.appendin
 close(lock)
 try Data().write(to: machine.appendingPathComponent("suspend.sfs"))
 rejects("suspended VM") { try store.exportBackup(folder: machine, to: base.appendingPathComponent("suspended.essplodevm")) }
+
+// A disk with a few thousand small holes: tar extraction fills them with zero
+// blocks, so import has to punch those runs out again and keep the content.
+let holesSrc = base.appendingPathComponent("SmallHoles", isDirectory: true)
+try fm.createDirectory(at: holesSrc, withIntermediateDirectories: true)
+let holesDisk = holesSrc.appendingPathComponent("disk.img")
+let holesBytes = 64 * 1024 * 1024
+let holesFD = open(holesDisk.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+precondition(holesFD >= 0 && ftruncate(holesFD, off_t(holesBytes)) == 0)
+var holeFill = [UInt8](repeating: 0, count: 1 << 20)
+for i in 0..<holeFill.count { holeFill[i] = UInt8(i % 251 + 1) }
+var filled = 0
+while filled < holesBytes {
+    let n = holeFill.withUnsafeBytes { raw in
+        pwrite(holesFD, raw.baseAddress!, min(holeFill.count, holesBytes - filled), off_t(filled))
+    }
+    precondition(n > 0)
+    filled += n
+}
+for i in 0..<3000 {
+    var h = fpunchhole()
+    h.fp_flags = 0; h.reserved = 0
+    h.fp_offset = off_t(1 << 20) + off_t(i * 16384)
+    h.fp_length = 12288
+    precondition(fcntl(holesFD, F_PUNCHHOLE, &h) == 0)
+}
+close(holesFD)
+let holesSourceUsed = store.diskUsage(holesDisk)!.used
+precondition(holesSourceUsed < holesBytes / 2, "fixture holes were not created")
+try Data("small firmware".utf8).write(to: holesSrc.appendingPathComponent("vars.fd"))
+var holeSettings = MachineSettings(); holeSettings.name = "SmallHoles"; holeSettings.os = "Windows 11"
+try store.saveSettings(holeSettings, folder: holesSrc)
+let holesArchive = base.appendingPathComponent("SmallHoles.essplodevm")
+try store.exportBackup(folder: holesSrc, to: holesArchive)
+let holesRestored = try store.importBackup(from: holesArchive, into: library)
+let holesRestoredDisk = holesRestored.folder.appendingPathComponent("disk.img")
+let holesRestoredUsed = store.diskUsage(holesRestoredDisk)!.used
+precondition(holesRestoredUsed < holesSourceUsed + 8 * 1024 * 1024,
+             "small holes were not reclaimed: restored \(holesRestoredUsed), source \(holesSourceUsed)")
+let holesSame = try Data(contentsOf: holesDisk) == Data(contentsOf: holesRestoredDisk)
+precondition(holesSame, "small-hole disk content changed")
+print("small holes: source \(holesSourceUsed), restored \(holesRestoredUsed)")
+
+// The destination must be able to hold the disks at their full expanded size
+// before extraction starts.
+let hugeSrc = base.appendingPathComponent("TooBig", isDirectory: true)
+try fm.createDirectory(at: hugeSrc, withIntermediateDirectories: true)
+var space = statfs()
+precondition(statfs(base.path, &space) == 0)
+let available = UInt64(space.f_bavail) * UInt64(space.f_bsize)
+let hugeBytes = (available + 2 * 1024 * 1024 * 1024) / 512 * 512
+let hugeDisk = hugeSrc.appendingPathComponent("disk.img")
+let hugeFD = open(hugeDisk.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+precondition(hugeFD >= 0 && ftruncate(hugeFD, off_t(hugeBytes)) == 0)
+precondition(pwrite(hugeFD, "x", 1, 0) == 1)
+close(hugeFD)
+try Data("huge firmware".utf8).write(to: hugeSrc.appendingPathComponent("vars.fd"))
+var hugeSettings = MachineSettings(); hugeSettings.name = "TooBig"; hugeSettings.os = "Windows 11"
+try store.saveSettings(hugeSettings, folder: hugeSrc)
+let hugeArchive = base.appendingPathComponent("TooBig.essplodevm")
+try store.exportBackup(folder: hugeSrc, to: hugeArchive)
+let hugeBefore = try fm.contentsOfDirectory(atPath: library.path).count
+rejectsWith("insufficient free space", "Not enough free space") {
+    _ = try store.importBackup(from: hugeArchive, into: library)
+}
+let hugeAfter = try fm.contentsOfDirectory(atPath: library.path)
+precondition(hugeAfter.count == hugeBefore, "no partial machine after low space")
+precondition(hugeAfter.filter { $0.hasPrefix(".essplode-backup-") }.isEmpty)
+
 print("check_backup: ok (portable sparse roundtrip, corruption, collision, locking)")
 SWIFT
 swiftc -module-cache-path "$tmp/cache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \

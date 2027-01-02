@@ -303,7 +303,10 @@ are not included.
 
 To restore, choose **File → Import VM…** and select the archive. Essplode verifies
 the checksum and creates a separate, stopped machine in the library; it never
-replaces an existing machine. Shared folders, clipboard sharing, port forwarding,
+replaces an existing machine. Extracting needs temporary free space for the
+disks at their full size; Essplode checks this before extracting, then frees
+runs of zero blocks in the restored disks so small holes do not stay expanded.
+Shared folders, clipboard sharing, port forwarding,
 USB, microphone and automatic login startup are disabled in the restored copy.
 Reattach any needed ISO and host folders explicitly. The UEFI variables and extra disks travel with
 the backup. Export requires an installed, non-suspended machine created by
