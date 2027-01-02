@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+int pc_serial3_enabled; // suspend.o asks whether COM3 is in use; check_memory does not link pc.o
 int net_82573(void) { return 0; } // suspend.o asks which network card the machine has
 
 static CPU cpu;

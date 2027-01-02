@@ -207,7 +207,7 @@ static void build_battery(Aml *b) {
     aml_close(b); // BAT0
 }
 
-static void build_dsdt(Aml *b, u32 lowram, const AcpiPci *pci, int npci, int battery) {
+static void build_dsdt(Aml *b, u32 lowram, const AcpiPci *pci, int npci, int battery, int serial_monitor) {
     aml_name(b, "_S4_"); // hibernation: Package (4) {2, 2, 0, 0}; 2 needs a BytePrefix, so the length is 8
     aml_package_w(b, 4, 1);
     aml_int(b, 2), aml_int(b, 2), aml_int(b, 0), aml_int(b, 0);
@@ -268,6 +268,7 @@ static void build_dsdt(Aml *b, u32 lowram, const AcpiPci *pci, int npci, int bat
     ISA(b, "RTC_", "PNP0B00", 0, IO(0x70, 2), IRQ(8));
     ISA(b, "COM1", "PNP0501", 1, IO(0x3f8, 8), IRQ(4));
     ISA(b, "COM2", "PNP0501", 2, IO(0x2f8, 8), IRQ(3));
+    if (serial_monitor) { ISA(b, "COM3", "PNP0501", 3, IO(0x3e8, 8), IRQ(5)); }
     ISA(b, "TIMR", "PNP0100", 0, IO(0x40, 4), IRQ(0));
     ISA(b, "PIC_", "PNP0000", 0, IO(0x20, 2), IO(0xa0, 2), IRQ(2));
     aml_close(b);
@@ -289,13 +290,13 @@ static void build_dsdt(Aml *b, u32 lowram, const AcpiPci *pci, int npci, int bat
 }
 
 int acpi_rsdt;
-AcpiBlobs acpi_build_tables(u32 lowram, const AcpiPci *pci, int npci, int ncpu, int hpet, int battery) {
+AcpiBlobs acpi_build_tables(u32 lowram, const AcpiPci *pci, int npci, int ncpu, int hpet, int battery, int serial_monitor) {
     static u8 am[8192], rs[36];
     memset(tb, 0, sizeof tb), memset(ld, 0, sizeof ld), memset(rs, 0, sizeof rs);
     Aml b;
     aml_init(&b, am, sizeof am);
     b.w = 3; // every PkgLength three bytes wide, as this table has always had them
-    build_dsdt(&b, lowram, pci, npci, battery);
+    build_dsdt(&b, lowram, pci, npci, battery, serial_monitor);
     tn = 0, ln = 0;
     ld_cmd(1, TBL, 0, 64, 1, 0);
     ld_cmd(1, "etc/acpi/rsdp", 0, 16, 2, 0);

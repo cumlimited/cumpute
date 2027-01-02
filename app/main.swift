@@ -357,7 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let busy = manager.isBusy(machine), installing = manager.installs[machine.id] != nil // only Turn Off, which keeps its discs
         startMenuItem?.isEnabled = !running && !busy
         restartMenuItem?.isEnabled = running && !busy && !installing
-        suspendMenuItem?.isEnabled = running && !busy && machine.canSuspend
+        suspendMenuItem?.isEnabled = running && !busy && machine.canSuspend && !manager.serialMachineIDs.contains(machine.id)
         shutDownMenuItem?.isEnabled = running && !busy && !installing
         turnOffMenuItem?.isEnabled = running && !manager.busyMachineIDs.contains(machine.id) // also stops a stuck Restart
         guestToolsMenuItem?.isEnabled = !busy && (running || machine.settings.suspended != true)

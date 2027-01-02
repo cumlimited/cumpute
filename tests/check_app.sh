@@ -1111,6 +1111,34 @@ do {
     manager.reload()
     precondition(store.loadSettings(folder: legacyDir).settingUp == nil, "missing owner line must allow finishRun")
     precondition(store.readPid(folder: legacyDir) == nil, "missing owner line must remove pid file on finishRun")
+
+    // 10. A machine started with a serial port remembers that in its pid file, so
+    // a reopened Essplode still skips it for suspend-on-quit instead of waiting
+    // for a suspend the serial session refuses.
+    func liveSleeper() throws -> Process {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sleep"); p.arguments = ["30"]; try p.run()
+        return p
+    }
+    let serialDir = try makeMachine("ReopenSerial", os: "Windows 11")
+    var ss = store.loadSettings(folder: serialDir); ss.suspendOnQuit = true; try store.saveSettings(ss, folder: serialDir)
+    let serialSleeper = try liveSleeper()
+    store.writePid(folder: serialDir, pid: serialSleeper.processIdentifier, serial: true)
+    precondition(store.readSerialSession(folder: serialDir), "serial session flag must be read from the pid file")
+    let plainDir = try makeMachine("ReopenPlain", os: "Windows 11")
+    var ps = store.loadSettings(folder: plainDir); ps.suspendOnQuit = true; try store.saveSettings(ps, folder: plainDir)
+    let plainSleeper = try liveSleeper()
+    store.writePid(folder: plainDir, pid: plainSleeper.processIdentifier)
+    precondition(!store.readSerialSession(folder: plainDir), "plain run must not have a serial flag")
+    let reopened = MachineManager()
+    let serialMachine = reopened.machines.first { $0.folder.path == serialDir.path }!
+    let plainMachine = reopened.machines.first { $0.folder.path == plainDir.path }!
+    precondition(reopened.serialMachineIDs.contains(serialMachine.id), "reopened app must remember the serial session")
+    let quitTargets = reopened.runningMachinesToSuspendOnQuit()
+    precondition(!quitTargets.contains { $0.id == serialMachine.id }, "serial machine must not be suspended on quit")
+    precondition(quitTargets.contains { $0.id == plainMachine.id }, "plain suspend-on-quit machine must still be included")
+    for p in [serialSleeper, plainSleeper] { kill(p.processIdentifier, SIGKILL); p.waitUntilExit() }
+    reopened.refreshStates()
+    precondition(!reopened.serialMachineIDs.contains(serialMachine.id), "serial session cleared when the run ends")
 }
 SWIFT
 swiftc -D DEBUG -module-cache-path "$root/build/ModuleCache" -disable-sandbox -swift-version 5 -target arm64-apple-macos14.0 \

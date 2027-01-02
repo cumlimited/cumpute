@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // make build/check_dev && build/check_dev
+#include <sys/socket.h>
+#include <sys/file.h>
+#include <poll.h>
+#include <termios.h>
+#include <util.h>
 #include "../src/hda.h"
 #include "../src/pc.h"
 #include "../src/q35.h"
@@ -4003,7 +4008,7 @@ static void test_hpet(void) {
           b && (v & 0xff) == 1); // with HPET=1 the block is there; by default it stays absent, as before
 
     // The standard 56-byte ACPI HPET table, built for HPET=1.
-    AcpiBlobs ab = acpi_build_tables(LOW_RAM, 0, 0, ncpu, 1, 0);
+    AcpiBlobs ab = acpi_build_tables(LOW_RAM, 0, 0, ncpu, 1, 0, 0);
     const u8 *tbl = ab.tables;
     u32 size = ab.tables_len;
     check("hpet-tables-file", size && size <= 65536);
@@ -6141,6 +6146,7 @@ static void test_pic(void) {
 
 static char com2clip[64];
 static int com2n;
+void pc_serial3_test_auto(int on);
 static void com2_cb(const char *s) { snprintf(com2clip, sizeof com2clip, "%s", s); com2n++; }
 static u8 cmos_r(u8 reg) {
     u64 v = reg;
@@ -6157,6 +6163,384 @@ static void cmos_w(u8 reg, u8 val) {
 static int bcd_ok(u8 v, int lo, int hi) {
     int x = (v >> 4) * 10 + (v & 15);
     return (v & 15) <= 9 && (v >> 4) <= 9 && x >= lo && x <= hi;
+}
+
+static void test_serial_monitor(void) {
+    pc_power_on();
+    u64 v = 0;
+    check("com3-disabled-by-default", !pc_io(&c, 0x3e8, 1, 0, &v));
+    int fds[2];
+    if (pipe(fds)) { check("com3-pipe", 0); return; }
+    check("com3-attach", pc_serial3_set_fd(fds[0], 0));
+    check("com3-port-present", pc_io(&c, 0x3e8, 1, 0, &v));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3e8, 1, 'M');
+    check("com3-loopback-ready", io_in(0x3ed, 1) & 1);
+    eq("com3-loopback-byte", io_in(0x3e8, 1), 'M');
+    io_out(0x3ec, 1, 8);
+    check("com3-host-source", write(fds[1], "Hi", 2) == 2);
+    run_cpu();
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-host-byte1", io_in(0x3e8, 1), 'H');
+    eq("com3-host-byte2", io_in(0x3e8, 1), 'i');
+    eq("com1-unaffected", io_in(0x3fd, 1) & 1, 0);
+    eq("com2-unaffected", io_in(0x2fd, 1) & 1, 0);
+    close(fds[1]);
+    pc_serial3_set_fd(-1, 0);
+    pc_power_on();
+    check("com3-detached", !pc_io(&c, 0x3e8, 1, 0, &v));
+}
+
+static void test_serial_duplex(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    check("com3-duplex-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'X');
+    now_ns += 10000000;
+    run_cpu();
+    char c = 0;
+    eq("com3-nonfifo-tx", read(fds[1], &c, 1), 1);
+    eq("com3-nonfifo-byte", c, 'X');
+    io_out(0x3ea, 1, 1);
+    io_out(0x3e8, 1, 'Y');
+    now_ns += 10000000;
+    run_cpu();
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-fifo-tx", read(fds[1], &c, 1), 1);
+    eq("com3-fifo-byte", c, 'Y');
+    check("com3-reply", write(fds[1], "Z", 1) == 1);
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-duplex-rx", io_in(0x3e8, 1), 'Z');
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3e8, 1, 'L');
+    now_ns += 10000000;
+    run_cpu();
+    check("com3-loopback-does-not-transmit", read(fds[1], &c, 1) < 0);
+    eq("com3-duplex-loopback", io_in(0x3e8, 1), 'L');
+    check("com3-loopback-host-input", write(fds[1], "Q", 1) == 1);
+    now_ns += 10000000;
+    run_cpu();
+    io_out(0x3ec, 1, 8);
+    now_ns += 10000000;
+    run_cpu();
+    eq("com3-loopback-host-input-discarded", io_in(0x3ed, 1) & 1, 0);
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
+}
+
+static void test_serial_tty(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    int competing = open(ttyname(slave), O_RDWR | O_NOCTTY | O_NONBLOCK);
+    check("com3-competing-open", competing >= 0);
+    if (competing >= 0) {
+        check("com3-competing-lock", flock(competing, LOCK_EX | LOCK_NB) == 0);
+        int claimed = pc_serial3_set_fd(slave, 1);
+        check("com3-reject-cooperating-owner", !claimed);
+        close(competing);
+        if (claimed) { pc_serial3_set_fd(-1, 0); close(master); return; }
+    }
+    struct termios t;
+    check("com3-pty-get", tcgetattr(slave, &t) == 0);
+    t.c_cflag |= CSTOPB;
+    cfsetspeed(&t, B9600);
+    check("com3-pty-seed", tcsetattr(slave, TCSANOW, &t) == 0);
+    check("com3-pty-attach", pc_serial3_set_fd(slave, 1));
+    check("com3-pty-settings", tcgetattr(slave, &t) == 0);
+    eq("com3-default-baud", cfgetospeed(&t), B115200);
+    eq("com3-default-8n1", t.c_cflag & (CSIZE | CSTOPB | PARENB), CS8);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'A');
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3);
+    check("com3-pty-settings-before-poll", tcgetattr(slave, &t) == 0);
+    eq("com3-queued-byte-keeps-old-baud", cfgetospeed(&t), B115200);
+    io_out(0x3e8, 1, 'B');
+    now_ns += 10000000; run_cpu();
+    char byte = 0;
+    eq("com3-pre-change-byte-delivered", read(master, &byte, 1), 1);
+    eq("com3-pre-change-byte", byte, 'A');
+    check("com3-post-change-byte-not-yet-sent", read(master, &byte, 1) < 0 && errno == EAGAIN);
+    now_ns += 10000000; run_cpu();
+    now_ns += 10000000; run_cpu();
+    check("com3-pty-settings-after-poll", tcgetattr(slave, &t) == 0);
+    eq("com3-baud-after-drain", cfgetospeed(&t), B9600);
+    eq("com3-post-change-byte-delivered", read(master, &byte, 1), 1);
+    eq("com3-post-change-byte", byte, 'B');
+    io_out(0x3ec, 1, 0x10);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 1);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    now_ns += 10000000; run_cpu();
+    check("com3-pty-settings-after-loopback", tcgetattr(slave, &t) == 0);
+    eq("com3-loopback-restores-baud", cfgetospeed(&t), B115200);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
+static void test_serial_threaded(void) {
+    // Exercise the production serial worker loop with real waits rather than
+    // the simulated clock the other COM3 tests use.
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-threaded-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_auto(1);
+    check("com3-threaded-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'T');
+    struct pollfd p = {.fd = fds[1], .events = POLLIN};
+    check("com3-threaded-tx-ready", poll(&p, 1, 1000) == 1);
+    char b = 0;
+    eq("com3-threaded-tx-read", read(fds[1], &b, 1), 1);
+    eq("com3-threaded-tx-byte", b, 'T');
+    check("com3-threaded-reply-write", write(fds[1], "R", 1) == 1);
+    int got = 0;
+    for (int i = 0; i < 1000 && !got; i++) {
+        if (io_in(0x3ed, 1) & 1) got = 1; // COM3 line status: data ready
+        else usleep(1000);
+    }
+    check("com3-threaded-rx-ready", got);
+    eq("com3-threaded-rx-byte", io_in(0x3e8, 1), 'R');
+    close(fds[1]);
+    int off = 0;
+    for (int i = 0; i < 1000 && !off; i++) {
+        if (!io_in(0x3ee, 1)) off = 1;
+        else usleep(1000);
+    }
+    check("com3-threaded-disconnect", off);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    pc_power_on();
+}
+
+void pc_serial3_test_hook(void (*fn)(int event));
+static volatile int serial_hook_event, serial_hook_entered, serial_hook_release;
+static void serial_test_hook(int event) {
+    if (__atomic_load_n(&serial_hook_event, __ATOMIC_SEQ_CST) != event) return;
+    __atomic_store_n(&serial_hook_event, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_entered, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&serial_hook_release, __ATOMIC_SEQ_CST)) usleep(1000);
+    __atomic_store_n(&serial_hook_release, 0, __ATOMIC_SEQ_CST);
+}
+static void serial_hook_arm(int event) {
+    __atomic_store_n(&serial_hook_entered, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_release, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&serial_hook_event, event, __ATOMIC_SEQ_CST);
+}
+static int serial_hook_wait(void) {
+    for (int i = 0; i < 2000; i++) {
+        if (__atomic_load_n(&serial_hook_entered, __ATOMIC_SEQ_CST)) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+static void serial_hook_release_now(void) { __atomic_store_n(&serial_hook_release, 1, __ATOMIC_SEQ_CST); }
+
+// Guest restart while a host write is in flight: the old result must not advance
+// the cleared queue (which used to wrap and stream garbage to the port).
+static void test_serial_reset_during_write(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-epoch-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-epoch-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(2);
+    io_out(0x3e8, 1, 'A');
+    check("com3-epoch-write-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the worker is about to call write()
+    serial_hook_release_now();
+    usleep(50000);
+    char buf[16];
+    int total = 0;
+    for (;;) {
+        ssize_t n = read(fds[1], buf, sizeof buf);
+        if (n <= 0) break;
+        total += (int)n;
+        if (total > 4) break;
+    }
+    check("com3-epoch-no-flood", total <= 1);
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    io_out(0x3e8, 1, 'B');
+    char got = 0;
+    for (int i = 0; i < 1000 && !got; i++) {
+        if (read(fds[1], &got, 1) == 1) break;
+        got = 0;
+        usleep(1000);
+    }
+    eq("com3-epoch-new-session", got, 'B');
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
+}
+
+// A line change made while serial3_apply_line is running must still be applied.
+static void test_serial_line_change_in_flight(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-line-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-line-attach", pc_serial3_set_fd(slave, 1));
+    serial_hook_arm(1);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3); // 9600 8N1 queued
+    check("com3-line-apply-in-flight", serial_hook_wait());
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 while 8N1 is being applied
+    serial_hook_release_now();
+    struct termios t;
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-line-change-not-lost", ok);
+    if (!ok) tcgetattr(slave, &t);
+    eq("com3-line-final-baud", cfgetospeed(&t), B9600);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
+// Bytes from a read that was under way while loopback switched on and off must
+// not reach the guest.
+static void test_serial_loopback_during_read(void) {
+    pc_power_on();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) { check("com3-readloop-socketpair", 0); return; }
+    fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-readloop-attach", pc_serial3_set_fd(fds[0], 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(3);
+    check("com3-readloop-in-flight", serial_hook_wait());
+    check("com3-readloop-host-byte", write(fds[1], "Q", 1) == 1);
+    io_out(0x3ec, 1, 0x10); // loopback on
+    io_out(0x3ec, 1, 8);    // loopback off again while read() is under way
+    serial_hook_release_now();
+    usleep(30000);
+    eq("com3-readloop-byte-dropped", io_in(0x3ed, 1) & 1, 0);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(fds[1]);
+    pc_power_on();
+}
+
+// A reset while a line change is being applied must make the next session
+// apply its own settings instead of trusting the stale cached divisor/format.
+static void test_serial_reset_during_line_apply(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-rline-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-rline-attach", pc_serial3_set_fd(slave, 1));
+    serial_hook_arm(1);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 queued
+    check("com3-rline-apply-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the setting is being applied
+    serial_hook_release_now();
+    struct termios t;
+    int stale = 0;
+    for (int i = 0; i < 2000 && !stale; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B9600 && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) stale = 1;
+        else usleep(1000);
+    }
+    check("com3-rline-stale-applied", stale);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 1);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3); // 115200 8N1 for the new session
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B115200 && (t.c_cflag & CSIZE) == CS8 && !(t.c_cflag & PARENB)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-rline-new-session-settings", ok);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
+// A successful write that finishes after a reset leaves bytes in the host tty:
+// the next line change has to wait for them to drain before changing settings.
+static void test_serial_write_dirty_after_reset(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-wdirty-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-wdirty-attach", pc_serial3_set_fd(slave, 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(2);
+    io_out(0x3e8, 1, 'A');
+    check("com3-wdirty-write-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the worker is about to write()
+    serial_hook_release_now();
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 while the old byte is still queued in the tty
+    usleep(50000);
+    struct termios t;
+    int waited = !tcgetattr(slave, &t) && cfgetospeed(&t) == B115200 && (t.c_cflag & CSIZE) == CS8 && !(t.c_cflag & PARENB);
+    check("com3-wdirty-waits-for-drain", waited);
+    char junk[64];
+    while (read(master, junk, sizeof junk) > 0) {}
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B9600 && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-wdirty-applies-after-drain", ok);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
 }
 
 static void test_rtc_pm_serial(void) {
@@ -8558,6 +8942,15 @@ int main(int argc, char **argv) {
     test_pit_pic();
     test_pit_ext();
     test_pic();
+    test_serial_monitor();
+    test_serial_duplex();
+    test_serial_tty();
+    test_serial_threaded();
+    test_serial_reset_during_write();
+    test_serial_line_change_in_flight();
+    test_serial_loopback_during_read();
+    test_serial_reset_during_line_apply();
+    test_serial_write_dirty_after_reset();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

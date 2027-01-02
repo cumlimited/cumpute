@@ -22,6 +22,8 @@ int pc_trylock(void); // non-blocking, keeps core.run set (for mmio_fast)
 void pc_tryunlock(void);
 void pc_serial_stats(void);
 void pc_serial_in(const u8 *s, int n);
+extern int pc_serial3_enabled; // optional read-only serial monitor
+int pc_serial3_set_fd(int fd, int transmit); // takes ownership on success; -1 disables; CPUs must be stopped
 int pc_serial2_in(const u8 *s, int n);                  // COM2, to the guest; waits for ring space: the guest thread only
 void pc_msi(u64 addr, u32 data);
 void pc_cmos(int r, int v);

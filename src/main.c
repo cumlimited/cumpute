@@ -8,6 +8,9 @@
 #include "gpu.h"
 #include <mach-o/loader.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -286,10 +289,31 @@ static void *machine_thread(void *a) {
     window_away();
     exit(r);
 }
+// Explicit host serial connection; the monitor mode is read-only.
+static int serial_monitor_open(const char *path, int transmit) {
+    if ((strncmp(path, "/dev/cu.usb", sizeof("/dev/cu.usb") - 1) && strncmp(path, "/dev/cu.wchusbserial", sizeof("/dev/cu.wchusbserial") - 1) && strncmp(path, "/dev/cu.SLAB_USBtoUART", sizeof("/dev/cu.SLAB_USBtoUART") - 1)) || strchr(path + 8, '/')) {
+        fprintf(stderr, "serial monitor: choose a USB callout device (/dev/cu.usb...)\n");
+        return 0;
+    }
+    int fd = open(path, (transmit ? O_RDWR : O_RDONLY) | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { perror("serial monitor: open"); return 0; }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode) || !isatty(fd)) {
+        fprintf(stderr, "serial monitor: not a character device\n");
+        close(fd); return 0;
+    }
+    if (!pc_serial3_set_fd(fd, transmit)) {
+        perror("serial monitor: claim/configure"); close(fd); return 0;
+    }
+    fprintf(stderr, "serial COM3: %s\n", transmit ? "bidirectional, guest-controlled line settings" : "115200 8N1, input only");
+    return 1;
+}
 static void usage(void) {
     fprintf(stderr, "usage: superfast [-r suspend-file] [-i interpreter] [-s statistics] [-t no TSO] [-m MiB] [-p processors] [-g GPU] [-w window] [-R retina] [-F N] [--no-clipboard] [--no-drop] [--share SHARE] image\n"
                     "       superfast [...] -k bzImage [-r initrd] [-a command line]\n"
                     "       superfast [...] [-w window] [-F N] [-g GPU] [-a audio] [--mic] [-n network] -f firmware [-v variables] [-d disk image] [-c CD image]\n"
+                    "             --serial-monitor /dev/cu.usb...: input-only USB serial (COM3, 115200 8N1; no suspend)\n"
+                    "             --serial-port /dev/cu.usb...: bidirectional USB serial (COM3; no suspend)\n"
                     "             --mic: add a microphone input to HD Audio (with -a, ignored with -b legacy BIOS)\n"
                     "             -v: a missing or empty variables file is made a blank 540672-byte store (the size for edk2-x86_64-code.fd)\n"
                     "             -b VGA-BIOS: the firmware is a legacy BIOS (SeaBIOS), with this option ROM for the display (experimental)\n"
@@ -316,10 +340,14 @@ int main(int argc, char **argv) {
         {"no-drop", no_argument, 0, 1001},
         {"share", required_argument, 0, 1002},
         {"mic", no_argument, 0, 1003},
+        {"serial-monitor", required_argument, 0, 1004},
+        {"serial-port", required_argument, 0, 1005},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0},
     };
     int o;
+    const char *serial_monitor = NULL;
+    int serial_transmit = 0;
     if (getenv("CD") && *getenv("CD")) m.cd = getenv("CD");
     retina = getenv("SF_RETINA") ? atoi(getenv("SF_RETINA")) != 0 : 0; // -R is the same; either turns it on
     while ((o = getopt_long(argc, argv, kernel ? "istgwRnha:b:k:r:m:f:F:v:d:c:p:2:3:" : "istgwRnhab:k:r:m:f:F:v:d:c:p:2:3:", longopts, 0)) >= 0)
@@ -359,6 +387,8 @@ int main(int argc, char **argv) {
         case 1001: setenv("SF_DROP", "0", 1); break;
         case 1002: setenv("SHARE", optarg, 1); break;
         case 1003: m.mic = 1; break;
+        case 1004: serial_monitor = optarg; serial_transmit = 0; break;
+        case 1005: serial_monitor = optarg; serial_transmit = 1; break;
         default: return 2;
         }
     // Keep Linux's historical -r initrd, in either order with -r checkpoint.
@@ -402,6 +432,10 @@ int main(int argc, char **argv) {
     bare_gpu = m.gpu && !m.code;
     if (bare_gpu && (kernel || ncpu != 1))
         return fprintf(stderr, "main: bare GPU needs a single-core Mach-O guest\n"), 2;
+    if (serial_monitor && (!m.code || m.vgabios || restore))
+        return fprintf(stderr, "serial monitor: requires a fresh UEFI machine boot\n"), 2;
+    if (serial_monitor && !serial_monitor_open(serial_monitor, serial_transmit)) return 2;
+    if (pc_serial3_enabled) setenv("SF_SUSPEND", "", 1);
     image = argv[optind];
     if (!kernel && !m.code) setvbuf(stdout, NULL, _IOLBF, 0);
     if (!window)

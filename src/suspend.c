@@ -590,6 +590,7 @@ static void suspend_picture(const char *path) {
     free(tmp), free(dst);
 }
 void machine_suspend(const char *path) {
+    if (pc_serial3_enabled) { fprintf(stderr, "suspend: unavailable with serial monitor\n"); return; }
     if (!__atomic_load_n(&available, __ATOMIC_ACQUIRE) || pthread_mutex_trylock(&request)) {
         fprintf(stderr, "suspend: machine busy\n");
         return;
