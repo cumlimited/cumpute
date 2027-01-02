@@ -2812,6 +2812,55 @@ final class MachineManager: ObservableObject {
         }
     }
 
+    @Published private(set) var backupJobs: [VMBackup.Job] = []
+
+    /// One export or import at a time: its progress sheet owns the window.
+    var backupBusy: Bool { importingBackup || !backupJobs.isEmpty }
+
+    /// Quitting cancels backup work and terminates its tar processes; any
+    /// staging folder left behind is removed at the next launch. The jobs stay
+    /// listed until their workers finish cleaning up, so another backup cannot
+    /// start alongside them.
+    func cancelBackups() {
+        for job in backupJobs { job.cancel() }
+    }
+
+    /// Backup work is mutually exclusive with start, duplicate and snapshot operations.
+    func exportBackup(_ machine: Machine, to archive: URL, job: VMBackup.Job, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard !backupBusy else { completion(.failure(EssplodeError.message("Another backup is already in progress. Wait for it to finish."))); return }
+        do { try ensureDuplicateAllowed(machine) }
+        catch { completion(.failure(error)); return }
+        let store = self.store, folder = machine.folder, id = machine.id
+        busyMachineIDs.insert(id)
+        backupJobs.append(job)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try store.exportBackup(folder: folder, to: archive, job: job) }
+            DispatchQueue.main.async {
+                self?.busyMachineIDs.remove(id)
+                self?.backupJobs.removeAll { $0 === job }
+                completion(result)
+            }
+        }
+    }
+
+    @Published private(set) var importingBackup = false
+
+    func importBackup(from archive: URL, job: VMBackup.Job, completion: @escaping (Result<Machine, Error>) -> Void) {
+        guard !backupBusy else { completion(.failure(EssplodeError.message("Another backup is already in progress. Wait for it to finish."))); return }
+        importingBackup = true
+        backupJobs.append(job)
+        let store = self.store
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try store.importBackup(from: archive, job: job) }
+            DispatchQueue.main.async {
+                self?.importingBackup = false
+                self?.backupJobs.removeAll { $0 === job }
+                self?.reload() // a volume-flush warning may follow successful publication
+                completion(result)
+            }
+        }
+    }
+
     private func ensureDuplicateAllowed(_ machine: Machine) throws {
         guard machine.isAppSupport else {
             throw EssplodeError.message("Only machines in Application Support can be duplicated.")

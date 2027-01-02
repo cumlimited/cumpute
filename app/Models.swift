@@ -543,10 +543,12 @@ struct MachineListEntry: Codable {
 
 enum EssplodeError: LocalizedError {
     case message(String)
+    case cancelled(String)
 
     var errorDescription: String? {
         switch self {
         case .message(let m): return m
+        case .cancelled(let what): return "\(what) cancelled."
         }
     }
 }

@@ -16,6 +16,58 @@ func showErrorAlert(_ error: Error) {
     alert.runModal()
 }
 
+func isBackupCancelled(_ error: Error) -> Bool {
+    if case EssplodeError.cancelled = error { return true }
+    return false
+}
+
+let backupProgressSheetID = NSUserInterfaceItemIdentifier("EssplodeBackupProgress")
+
+/// The main window's topmost sheet that is not a backup progress sheet. Quit
+/// alerts attach to its parent window, so a cancelled backup closing its
+/// progress sheet cannot take the quit alert down with it.
+func backupSheetParent(_ window: NSWindow) -> NSWindow {
+    var parent = window
+    while let sheet = parent.attachedSheet, sheet.identifier != backupProgressSheetID { parent = sheet }
+    return parent
+}
+
+/// Runs a backup operation while showing an indeterminate progress sheet with
+/// a Cancel button. The sheet attaches to the main window (opened first when it
+/// was closed), never to another backup progress sheet. Cancelling terminates
+/// tar and lets the worker clean up.
+func runBackupProgress<T>(title: String, message: String, job: VMBackup.Job, parent mainWindow: NSWindow? = nil,
+                          start: @escaping (@escaping (Result<T, Error>) -> Void) -> Void,
+                          completion: @escaping (Result<T, Error>) -> Void) {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = message
+    alert.addButton(withTitle: "Cancel")
+    let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 240, height: 20))
+    spinner.style = .bar
+    spinner.isIndeterminate = true
+    alert.accessoryView = spinner
+    spinner.startAnimation(nil)
+    alert.window.identifier = backupProgressSheetID
+    var parent = mainWindow ?? NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
+    while let sheet = parent?.attachedSheet, sheet.identifier != backupProgressSheetID { parent = sheet }
+    var finished = false
+    func finish(_ result: Result<T, Error>) {
+        guard !finished else { return }
+        finished = true
+        if let parent, parent.sheets.contains(alert.window) { parent.endSheet(alert.window) }
+        completion(result)
+    }
+    if let parent {
+        alert.beginSheetModal(for: parent) { _ in
+            if !finished { job.cancel() }
+        }
+    }
+    start { result in
+        DispatchQueue.main.async { finish(result) }
+    }
+}
+
 func gbText(_ mb: Int) -> String { mb % 1024 == 0 ? "\(mb / 1024) GB" : "\(mb) MB" }
 
 func releaseLabel(_ value: String) -> String {
@@ -1060,6 +1112,8 @@ struct MachineDetailView: View {
                                     : "Start \(machine.name) from the disc in its CD drive, this time only") { start(bootFromCD: true) })
             let off = machine.isAppSupport && !busy
             end.append(MoreItem(title: "Duplicate", enabled: off && machine.settings.suspended != true) { duplicate() })
+            end.append(MoreItem(title: "Export VM…", enabled: off && !manager.backupBusy && !suspended && machine.settings.image == nil && machine.settings.installing != true && machine.settings.settingUp != true,
+                                help: "Portable backup of the current powered-off machine, without snapshots.") { exportBackup() })
             if suspended { end.append(MoreItem(title: "Discard Suspended State", enabled: !busy, risky: true) { confirmDiscard = true }) }
             end.append(MoreItem(title: "Delete Machine…", enabled: off, risky: true) { onDelete() })
         }
@@ -1106,6 +1160,35 @@ struct MachineDetailView: View {
     private var hasBootableCD: Bool {
         let s = machine.settings
         return s.image == nil && [s.cd, s.cd2, s.cd3, s.cd4].contains { !($0 ?? "").isEmpty }
+    }
+
+    private func exportBackup() {
+        guard !manager.backupBusy else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export VM"
+        panel.message = "Includes virtual disks and settings, not snapshots, suspended memory or installer media. The file is not encrypted."
+        panel.nameFieldStringValue = machine.name + ".essplodevm"
+        panel.allowedContentTypes = [UTType(filenameExtension: "essplodevm") ?? .data]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let job = VMBackup.Job("Export")
+        runBackupProgress(title: "Exporting VM…",
+                          message: "Checking and writing the portable backup. Large backups can take a while.",
+                          job: job,
+                          start: { done in manager.exportBackup(machine, to: url, job: job, completion: done) },
+                          completion: { result in
+            switch result {
+            case .failure(let error):
+                if !isBackupCancelled(error) { showErrorAlert(error) }
+            case .success:
+                let alert = NSAlert()
+                alert.messageText = "VM exported"
+                alert.informativeText = "The portable backup was saved as " + url.lastPathComponent + "."
+                alert.addButton(withTitle: "Show in Finder")
+                alert.addButton(withTitle: "OK")
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            }
+        })
     }
 
     private func duplicate() {

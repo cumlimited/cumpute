@@ -289,7 +289,34 @@ Click **Snapshots** under the machine's screen. The newest is at the top.
 - **Delete** removes a snapshot (with a confirmation).
 
 Snapshots share the same physical disk as the machine, so they are not a
-backup. Copy the machine folder somewhere else while it is off for a backup.
+backup. Export a portable VM backup to another physical disk.
+
+## Portable VM backups
+
+Shut down the installed machine, then choose **More → Export VM…** and select a
+new filename ending in `.essplodevm`. The archive contains its current virtual
+disks, firmware variables and portable settings. Sparse disks retain their holes;
+the archive stores allocated data rather than empty capacity. It is not encrypted
+and contains everything saved in the guest, so keep it somewhere private.
+Snapshots, suspended RAM, logs, installer discs and shared host folders
+are not included.
+
+To restore, choose **File → Import VM…** and select the archive. Essplode verifies
+the checksum and creates a separate, stopped machine in the library; it never
+replaces an existing machine. Extracting needs temporary free space for the
+disks at their full size; Essplode checks this before extracting, then frees
+runs of zero blocks in the restored disks so small holes do not stay expanded.
+Shared folders, clipboard sharing, port forwarding,
+USB, microphone and automatic login startup are disabled in the restored copy.
+Reattach any needed ISO and host folders explicitly. The UEFI variables and extra disks travel with
+the backup. Export requires an installed, non-suspended machine created by
+Essplode. The destination volume must support exclusive renames and file
+flushing; Essplode checks before copying large data. Exports and restores have
+been tested on APFS. Only one export or import runs at a time; both show a
+progress sheet with Cancel, and **File → Import VM…** opens the main window
+first if it was closed. Quitting Essplode stops any running archive tool;
+leftover temporary folders are removed the next time the app opens, including
+on an external drive once it is connected again.
 
 ## Suspend and resume
 
@@ -520,7 +547,7 @@ last resort. Unsaved work in the guest is lost.
 - **No bridged networking.** Port forwarding works for `127.0.0.1`
   host ports (up to 16 rules).
 - **Snapshots are not backups.** They share one physical disk with the
-  machine. Copy the machine folder elsewhere for a backup.
+  machine. Export a portable VM backup to another physical disk.
 
 ## Going further
 
