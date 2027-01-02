@@ -6421,6 +6421,88 @@ static void test_serial_loopback_during_read(void) {
     pc_power_on();
 }
 
+// A reset while a line change is being applied must make the next session
+// apply its own settings instead of trusting the stale cached divisor/format.
+static void test_serial_reset_during_line_apply(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-rline-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-rline-attach", pc_serial3_set_fd(slave, 1));
+    serial_hook_arm(1);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 queued
+    check("com3-rline-apply-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the setting is being applied
+    serial_hook_release_now();
+    struct termios t;
+    int stale = 0;
+    for (int i = 0; i < 2000 && !stale; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B9600 && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) stale = 1;
+        else usleep(1000);
+    }
+    check("com3-rline-stale-applied", stale);
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 1);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 3); // 115200 8N1 for the new session
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B115200 && (t.c_cflag & CSIZE) == CS8 && !(t.c_cflag & PARENB)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-rline-new-session-settings", ok);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
+// A successful write that finishes after a reset leaves bytes in the host tty:
+// the next line change has to wait for them to drain before changing settings.
+static void test_serial_write_dirty_after_reset(void) {
+    pc_power_on();
+    int master, slave;
+    if (openpty(&master, &slave, NULL, NULL, NULL)) { check("com3-wdirty-pty", 0); return; }
+    fcntl(master, F_SETFL, O_NONBLOCK);
+    pc_serial3_test_hook(serial_test_hook);
+    pc_serial3_test_auto(1);
+    check("com3-wdirty-attach", pc_serial3_set_fd(slave, 1));
+    io_out(0x3eb, 1, 3);
+    io_out(0x3ec, 1, 8);
+    serial_hook_arm(2);
+    io_out(0x3e8, 1, 'A');
+    check("com3-wdirty-write-in-flight", serial_hook_wait());
+    pc_power_on(); // reset while the worker is about to write()
+    serial_hook_release_now();
+    io_out(0x3eb, 1, 0x83);
+    io_out(0x3e8, 1, 12);
+    io_out(0x3e9, 1, 0);
+    io_out(0x3eb, 1, 0x1a); // 9600 7E1 while the old byte is still queued in the tty
+    usleep(50000);
+    struct termios t;
+    int waited = !tcgetattr(slave, &t) && cfgetospeed(&t) == B115200 && (t.c_cflag & CSIZE) == CS8 && !(t.c_cflag & PARENB);
+    check("com3-wdirty-waits-for-drain", waited);
+    char junk[64];
+    while (read(master, junk, sizeof junk) > 0) {}
+    int ok = 0;
+    for (int i = 0; i < 2000 && !ok; i++) {
+        if (!tcgetattr(slave, &t) && cfgetospeed(&t) == B9600 && (t.c_cflag & CSIZE) == CS7 && (t.c_cflag & PARENB) && !(t.c_cflag & PARODD)) ok = 1;
+        else usleep(1000);
+    }
+    check("com3-wdirty-applies-after-drain", ok);
+    pc_serial3_test_hook(0);
+    pc_serial3_test_auto(0);
+    pc_serial3_set_fd(-1, 0);
+    close(master);
+    pc_power_on();
+}
+
 static void test_rtc_pm_serial(void) {
     pc_power_on();
     c.sfl = IF;
@@ -8827,6 +8909,8 @@ int main(int argc, char **argv) {
     test_serial_reset_during_write();
     test_serial_line_change_in_flight();
     test_serial_loopback_during_read();
+    test_serial_reset_during_line_apply();
+    test_serial_write_dirty_after_reset();
     test_rtc_pm_serial();
     test_pc_snap(0);
     test_pc_snap(1);

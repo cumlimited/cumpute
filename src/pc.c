@@ -1360,6 +1360,9 @@ static void serial3_clear_locked(void) {
 static void serial3_bump_locked(void) {
     serial3_epoch++;
     serial3_clear_locked();
+    // A stale line change may already have reached the tty before the reset;
+    // make sure the first setting of the new session is always applied.
+    serial3_div = 0; serial3_lcr = 0;
 }
 // Called by the guest side (under pc_lock) or by the serial thread itself.
 static void serial3_disconnect_locked(const char *reason) {
@@ -1597,10 +1600,12 @@ static void serial3_step_locked(void) {
             ssize_t n = write(fd, buf, count);
             int err = errno;
             pthread_mutex_lock(&serial3_mu);
+            // Bytes that reached the host still have to drain even if a reset
+            // cleared host_dirty while write() was in flight.
+            if (n > 0 && tty) serial3_host_dirty = 1;
             if (serial3_epoch != epoch || !LD(serial3_connected)) return;
             if (n > 0) {
                 serial3_r += (u32)n;
-                if (tty) serial3_host_dirty = 1;
             } else if (n < 0 && err != EAGAIN && err != EWOULDBLOCK && err != EINTR) {
                 serial3_disconnect_locked("output disconnected"); return;
             }
